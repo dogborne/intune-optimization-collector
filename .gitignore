@@ -1,0 +1,14 @@
+# Never commit collected assessment data, logs, salts or archives
+*.zip
+*.log
+label-salt.txt
+IntuneAssessmentData/
+IOC-Data/
+run-*/
+export/
+deep-dive*.json
+checks*.csv
+access-check.*
+run-manifest.json
+.DS_Store
+Thumbs.db
