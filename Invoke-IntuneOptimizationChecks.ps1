@@ -4690,14 +4690,18 @@ if ($ListOnly) {
     return
 }
 
-if ($PSCmdlet.ParameterSetName -eq 'AppOnly') {
-    Connect-MgGraph -TenantId $TenantId -ClientId $ClientId -CertificateThumbprint $CertificateThumbprint -ContextScope Process -NoWelcome
-} else {
-    $connect = @{ ContextScope = 'Process'; NoWelcome = $true }
-    if (-not $UseConsentedScopes) { $connect.Scopes = $script:RequiredScopes }
-    if ($TenantId) { $connect.TenantId = $TenantId }
-    if ($UseDeviceCode) { $connect.UseDeviceCode = $true }
-    Connect-MgGraph @connect
+$existingCtx = Get-MgContext -ErrorAction SilentlyContinue
+$reuseExisting = ($null -ne $existingCtx) -and ([string]::IsNullOrWhiteSpace($TenantId) -or "$($existingCtx.TenantId)" -ieq $TenantId.Trim())
+if (-not $reuseExisting) {
+    if ($PSCmdlet.ParameterSetName -eq 'AppOnly') {
+        Connect-MgGraph -TenantId $TenantId -ClientId $ClientId -CertificateThumbprint $CertificateThumbprint -ContextScope Process -NoWelcome
+    } else {
+        $connect = @{ ContextScope = 'Process'; NoWelcome = $true }
+        if (-not $UseConsentedScopes) { $connect.Scopes = $script:RequiredScopes }
+        if ($TenantId) { $connect.TenantId = $TenantId }
+        if ($UseDeviceCode) { $connect.UseDeviceAuthentication = $true }
+        Connect-MgGraph @connect
+    }
 }
 $context = Get-MgContext
 if (-not $context) { throw 'Sign-in failed. No Microsoft Graph context.' }

@@ -114,9 +114,8 @@ $null = New-Item -ItemType Directory -Path $runFolder -Force
 $null = New-Item -ItemType Directory -Path $exportFolder -Force
 
 $logPath = Join-Path -Path $runFolder -ChildPath 'collector.log'
-try { Start-Transcript -Path $logPath -Append | Out-Null } catch { }
-
-$script:GetRequestCount = 0
+$global:IocGraphRequestCount = 0
+$script:TranscriptStarted = $false
 $script:ConnectedByRunner = $false
 
 try {
@@ -168,28 +167,7 @@ try {
     }
     Write-Host ("[2/6] Verified Entra Tenant GUID: {0}" -f $resolvedTenantGuid) -ForegroundColor Green
 
-    # 4. Install strict HTTP GET-only global Proxy Guard on Invoke-MgGraphRequest
-    $realInvokeCmd = Get-Command -Name 'Microsoft.Graph.Authentication\Invoke-MgGraphRequest' -ErrorAction Stop
-    $global:RealInvokeMgGraphRequest = $realInvokeCmd
-    function global:Invoke-MgGraphRequest {
-        param(
-            [string]$Method = 'GET',
-            [Parameter(Position = 0)][string]$Uri,
-            $Body,
-            [hashtable]$Headers,
-            [string]$ContentType,
-            [string]$OutputFilePath,
-            [string]$OutputType,
-            [switch]$SkipHeaderValidation
-        )
-        if ($Method.ToUpperInvariant() -ne 'GET') {
-            throw ("ReadOnlyGuardBlocked: HTTP method '{0}' is prohibited. This collector allows GET requests only." -f $Method)
-        }
-        $script:GetRequestCount++
-        return (& $global:RealInvokeMgGraphRequest @PSBoundParameters)
-    }
-
-    # 5. Sign in (with automatic DeviceCode fallback on Windows Server if Auto is selected)
+    # 4. Sign in BEFORE starting transcript or pipeline redirection so PS 5.1 prints the DeviceCode prompt immediately
     $requiredScopes = @(
         'DeviceManagementConfiguration.Read.All',
         'DeviceManagementServiceConfig.Read.All',
@@ -218,25 +196,75 @@ try {
     }
 
     $connArgs = @{
-        TenantId     = $resolvedTenantGuid
-        NoWelcome    = $true
-        ContextScope = 'Process'
+        TenantId  = $resolvedTenantGuid
+        NoWelcome = $true
     }
     if (-not $UseConsentedScopes) { $connArgs['Scopes'] = $requiredScopes }
     if ($useDevAuth) { $connArgs['UseDeviceAuthentication'] = $true }
 
     try {
-        Connect-MgGraph @connArgs | Out-Null
+        Microsoft.Graph.Authentication\Connect-MgGraph @connArgs
     } catch {
         if ($AuthMode -eq 'Auto' -and -not $useDevAuth) {
             Write-Warning "Interactive browser sign-in failed ($($_.Exception.Message)). Falling back automatically to Device Code flow..."
             $connArgs['UseDeviceAuthentication'] = $true
-            Connect-MgGraph @connArgs | Out-Null
+            Microsoft.Graph.Authentication\Connect-MgGraph @connArgs
         } else {
             throw
         }
     }
     $script:ConnectedByRunner = $true
+
+    # Start transcript only AFTER interactive/device-code prompt completes so PS 5.1 never buffers Console.WriteLine
+    try {
+        Start-Transcript -Path $logPath -Append | Out-Null
+        $script:TranscriptStarted = $true
+    } catch { }
+
+    # 5. Install full ProxyCommand HTTP GET-only guard + Connect/Disconnect session reuse guards
+    $origCmd = Get-Command -Name 'Microsoft.Graph.Authentication\Invoke-MgGraphRequest' -CommandType Cmdlet -ErrorAction Stop
+    $meta = [System.Management.Automation.CommandMetadata]::new($origCmd)
+    $proxyCode = [System.Management.Automation.ProxyCommand]::Create($meta)
+    $guardInject = @'
+begin
+{
+    if ($PSBoundParameters.ContainsKey('Method') -and "$($PSBoundParameters['Method'])" -ine 'GET') {
+        throw ("ReadOnlyGuardBlocked: HTTP method '{0}' is prohibited. This collector allows GET requests only." -f $PSBoundParameters['Method'])
+    }
+    if (-not $PSBoundParameters.ContainsKey('Method')) {
+        $PSBoundParameters['Method'] = 'GET'
+    }
+    $global:IocGraphRequestCount = 1 + [int]$global:IocGraphRequestCount
+    try {
+'@
+    $rxBegin = [regex]::new('begin\s*\{\s*try\s*\{')
+    $guardedProxy = $rxBegin.Replace($proxyCode, $guardInject, 1)
+    Set-Item -Path 'Function:\global:Invoke-MgGraphRequest' -Value ([scriptblock]::Create($guardedProxy)) -Force
+
+    Set-Item -Path 'Function:\global:Connect-MgGraph' -Value {
+        [CmdletBinding()]
+        param(
+            [string]$TenantId,
+            [string[]]$Scopes,
+            [string]$ContextScope,
+            [switch]$NoWelcome,
+            [switch]$UseDeviceCode,
+            [switch]$UseDeviceAuthentication,
+            [string]$ClientId,
+            [string]$CertificateThumbprint
+        )
+        $activeCtx = Microsoft.Graph.Authentication\Get-MgContext
+        if (-not $activeCtx) {
+            throw 'Blocked: Start-IntuneAssessment.ps1 owns the Graph sign-in.'
+        }
+        return
+    } -Force
+
+    Set-Item -Path 'Function:\global:Disconnect-MgGraph' -Value {
+        [CmdletBinding()]
+        param()
+        return
+    } -Force
 
     $ctx = Get-MgContext
     if (-not $ctx -or "$($ctx.TenantId)".ToLowerInvariant() -ne $resolvedTenantGuid) {
@@ -322,7 +350,7 @@ try {
         psVersion         = "$($PSVersionTable.PSVersion)"
         isWindowsServer   = $isWindowsServer
         includeDeepDive   = $IncludeDeepDive
-        totalGraphGets    = $script:GetRequestCount
+        totalGraphGets    = [int]$global:IocGraphRequestCount
         readOnlyEnforced  = $true
     }
     [System.IO.File]::WriteAllText(
@@ -332,12 +360,16 @@ try {
     )
 } finally {
     Remove-Item -Path 'Function:\global:Invoke-MgGraphRequest' -ErrorAction SilentlyContinue
-    Remove-Variable -Name 'RealInvokeMgGraphRequest' -Scope Global -ErrorAction SilentlyContinue
+    Remove-Item -Path 'Function:\global:Connect-MgGraph' -ErrorAction SilentlyContinue
+    Remove-Item -Path 'Function:\global:Disconnect-MgGraph' -ErrorAction SilentlyContinue
+    Remove-Variable -Name 'IocGraphRequestCount' -Scope Global -ErrorAction SilentlyContinue
     if ($script:ConnectedByRunner) {
-        try { Disconnect-MgGraph | Out-Null } catch { }
+        try { Microsoft.Graph.Authentication\Disconnect-MgGraph | Out-Null } catch { }
         Write-Host 'Disconnected Microsoft Graph session cleanly.' -ForegroundColor Gray
     }
-    try { Stop-Transcript | Out-Null } catch { }
+    if ($script:TranscriptStarted) {
+        try { Stop-Transcript | Out-Null } catch { }
+    }
 }
 
 # Package portable ZIP outside runFolder for easy copy off the Admin Server
