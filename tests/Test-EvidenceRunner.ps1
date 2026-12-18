@@ -1,17 +1,17 @@
 #Requires -Version 5.1
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateSet('local','bootstrap','partial','upload','wrong-tenant')][string]$Scenario = 'local'
+    [ValidateSet('local','bootstrap','partial','upload','wrong-tenant','wrong-client','missing-scope')][string]$Scenario = 'local'
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
 $repository = Split-Path -Parent $PSScriptRoot
 $fixture = @{
-    Scenario=$Scenario; Tenant='11111111-1111-1111-1111-111111111111'
+    Scenario=$Scenario; Tenant='11111111-1111-1111-1111-111111111111'; ClientId='22222222-2222-2222-2222-222222222222'
     Connected=$false; Connects=0; Disconnects=0; Downloads=0; Uploads=0; Gets=0
     Revision=('a'*40); Repository=$repository
 }
-if ($Scenario -eq 'wrong-tenant') { $fixture.Connected=$true }
+if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope')) { $fixture.Connected=$true }
 function Get-Module {
     param([string]$Name,[switch]$ListAvailable)
     if ($Name -ne 'Microsoft.Graph.Authentication' -or -not $ListAvailable) { throw 'Unexpected module lookup' }
@@ -23,11 +23,21 @@ function Import-Module {
     if ($Name -ne 'Microsoft.Graph.Authentication') { throw 'Unexpected import' }
 }
 function Get-MgContext {
-    if ($fixture.Connected) { [pscustomobject]@{TenantId=$fixture.Tenant;Account='test@example.invalid';Scopes=@('mock')} }
+    if ($fixture.Connected) {
+        $clientId=$fixture.ClientId
+        if ($fixture.Scenario -eq 'wrong-client') { $clientId='33333333-3333-3333-3333-333333333333' }
+        $scopes=@(
+        'DeviceManagementConfiguration.Read.All','DeviceManagementManagedDevices.Read.All','DeviceManagementApps.Read.All',
+        'DeviceManagementServiceConfig.Read.All','DeviceManagementRBAC.Read.All','Policy.Read.All','Group.Read.All',
+        'Member.Read.Hidden','User.Read.All','Device.Read.All','Organization.Read.All'
+        )
+        if ($fixture.Scenario -eq 'missing-scope') { $scopes=$scopes | Where-Object { $_ -ne 'Member.Read.Hidden' } }
+        [pscustomobject]@{TenantId=$fixture.Tenant;ClientId=$clientId;Account='test@example.invalid';Scopes=$scopes}
+    }
 }
 function Connect-MgGraph {
-    param($TenantId,$ContextScope,$UseDeviceAuthentication,$NoWelcome,$Scopes)
-    if ($TenantId -ne $fixture.Tenant -or $ContextScope -ne 'Process' -or -not $UseDeviceAuthentication -or -not $NoWelcome -or 'Member.Read.Hidden' -notin $Scopes) { throw 'Unexpected authentication parameters' }
+    param($TenantId,$ClientId,$ContextScope,$UseDeviceAuthentication,$NoWelcome,$Scopes)
+    if ($TenantId -ne $fixture.Tenant -or $ClientId -ne $fixture.ClientId -or $ContextScope -ne 'Process' -or -not $UseDeviceAuthentication -or -not $NoWelcome -or 'Member.Read.Hidden' -notin $Scopes -or $Scopes.Count -ne 11) { throw 'Unexpected authentication parameters' }
     $fixture.Connected=$true
     $fixture.Connects++
 }
@@ -78,9 +88,9 @@ function Read-Host {
     $expiry=[Uri]::EscapeDataString([DateTimeOffset]::UtcNow.AddMinutes(10).ToString('o'))
     ConvertTo-SecureString "https://mockstorage123.blob.core.windows.net/drop/test.zip?sr=b&spr=https&sp=cw&se=$expiry&sig=SYNTHETIC" -AsPlainText -Force
 }
-$arguments=@{TenantId=$fixture.Tenant;CustomerName='Test';OutputRoot=$OutputDirectory}
+$arguments=@{TenantId=$fixture.Tenant;ClientId=$fixture.ClientId;CustomerName='Test';OutputRoot=$OutputDirectory}
 if ($Scenario -eq 'upload') { $arguments.Upload=$true; $arguments.StorageAccountName='mockstorage123' }
-if ($Scenario -eq 'wrong-tenant') { $arguments.TenantId='22222222-2222-2222-2222-222222222222' }
+if ($Scenario -eq 'wrong-tenant') { $arguments.TenantId='44444444-4444-4444-4444-444444444444' }
 $failure=$null
 try {
     if ($Scenario -eq 'bootstrap') {
@@ -90,8 +100,8 @@ try {
     }
 } catch { $failure=$_.Exception.Message }
 $code=$LASTEXITCODE
-if ($Scenario -eq 'wrong-tenant') {
-    if (-not $failure -or $fixture.Gets -or (Test-Path -LiteralPath $OutputDirectory)) { throw 'Wrong tenant was not blocked before collection' }
+if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope')) {
+    if (-not $failure -or $fixture.Gets -or (Test-Path -LiteralPath $OutputDirectory)) { throw "Invalid existing session ($Scenario) was not blocked before collection" }
 } else {
     if ($failure) { throw $failure }
     if ($fixture.Connects -ne 1 -or $fixture.Disconnects -ne 1 -or $fixture.Gets -lt 1) { throw 'Authentication lifecycle or collection was not exercised' }

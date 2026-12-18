@@ -11,10 +11,10 @@ Built to run seamlessly on **locked-down customer Windows Admin Servers / Jump H
 Run in Windows PowerShell 5.1 or later on the authorised collection host, replacing the runtime tenant GUID. No Git client or manual ZIP download is required:
 
 ```powershell
-& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/dogborne/intune-optimization-collector/main/Start-IntuneEvidence.ps1'))) -TenantId '<tenant-guid>' -CustomerName 'Assessment'
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/dogborne/intune-optimization-collector/main/Start-IntuneEvidence.ps1'))) -TenantId '<tenant-guid>' -ClientId '<public-client-app-guid>' -CustomerName 'Assessment'
 ```
 
-The remote launcher downloads a file-backed copy of itself and its four dependencies from one resolved Git commit, installs only `Microsoft.Graph.Authentication` if missing, uses visible device-code sign-in, and creates a uniquely named evidence ZIP under `C:\IntuneAssessmentData`. Use a protected, non-synchronised output folder; its ACLs are the operator's responsibility. The launcher does not bypass execution policy or tenant authentication controls. Review/trust the repository before executing downloaded code. `-SkipModuleInstall` prevents installation, and `-UseConsentedScopes` avoids requesting new consent but does not confer any missing access.
+The remote launcher downloads a file-backed copy of itself and its four dependencies from one resolved Git commit, installs only `Microsoft.Graph.Authentication` if missing, uses visible device-code sign-in, and creates a uniquely named evidence ZIP under `C:\IntuneAssessmentData`. `-ClientId` selects a customer-owned **public client** app registration; device-code flow requires the app to permit public-client flows. Use a protected, non-synchronised output folder; its ACLs are the operator's responsibility. The launcher does not bypass execution policy or tenant authentication controls. Review/trust the repository before executing downloaded code. `-SkipModuleInstall` prevents installation.
 
 The expanded collection includes policy details/settings/assignments, include/exclude targets, filters, scope tags and RBAC scope references; direct/transitive referenced and nested group membership; selected directory inventories; individual device details, hardware, attestation and per-setting states; Endpoint Analytics collections; and report export attempts for all names in `IntuneReportNames.json`. There is no device sampling limit.
 
@@ -22,7 +22,25 @@ Configuration collection is GET-only. The report exporter also POSTs solely to `
 
 For private storage transfer, append `-Upload -StorageAccountName '<approved-account>' -ContainerName 'drop'` to the single command. **No SAS belongs in that command or this repository.** Only after collection finishes, the runner prints the archive filename/hash and prompts privately for a fresh HTTPS-only, blob-scoped, create/write-only SAS expiring within two hours. Arrange that credential through the authorised storage owner; this repository neither provisions storage nor changes its network rules. Upload refuses overwrite and supports archives up to 5,000 MiB.
 
-The default Graph read scopes are DeviceManagementConfiguration, DeviceManagementManagedDevices, DeviceManagementApps, DeviceManagementServiceConfig, DeviceManagementRBAC, Policy, Group, RoleManagement.Read.Directory, User, Device and Organization read permissions, plus `Member.Read.Hidden`; the exact scopes appear in `Start-IntuneEvidence.ps1`. Administrator consent and appropriate Intune/directory roles may be necessary. Existing contexts must match the requested tenant. Only connections created by this runner are disconnected.
+With `-ClientId`, the runner requests these **Microsoft Graph delegated** permissions from that app registration. Configure them under **API permissions > Microsoft Graph > Delegated permissions** and grant tenant admin consent before collection:
+
+```text
+DeviceManagementConfiguration.Read.All
+DeviceManagementManagedDevices.Read.All
+DeviceManagementApps.Read.All
+DeviceManagementServiceConfig.Read.All
+DeviceManagementRBAC.Read.All
+Policy.Read.All
+Group.Read.All
+Member.Read.Hidden
+User.Read.All
+Device.Read.All
+Organization.Read.All
+```
+
+`Member.Read.Hidden` supports hidden group-membership enumeration; directory role membership and Intune RBAC/scope-tag visibility still constrain what the signed-in user can read. No Microsoft Graph **application permissions**, client secret or certificate are used by this device-code mode. `Reports.Read.All` is not requested: the report-export API accepts the Intune device-management read permissions above. Add no write permissions. If these delegated grants are absent, sign-in or specific API calls will fail; the collector records request failures rather than silently treating them as empty results.
+
+An existing Graph context must match the requested tenant and Client ID and contain every required scope; otherwise the launcher stops and asks for a fresh sign-in. Only connections created by this runner are disconnected.
 
 Each configuration/report directory has a `coverage.json` and a request journal. Exit code `2` preserves partial evidence when requests or membership visibility need review. Some reports require documented policy/device/app-specific filters; rerun those with `Export-IntuneEvidenceReports.ps1 -TenantId ... -ReportName ... -Filter ...` into a new output directory after approved sign-in.
 

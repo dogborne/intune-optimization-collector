@@ -2,12 +2,12 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][Guid]$TenantId,
+    [Guid]$ClientId,
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$')][string]$CustomerName = 'Assessment',
     [string]$OutputRoot = 'C:\IntuneAssessmentData',
     [switch]$Upload,
     [ValidatePattern('^[a-z0-9]{3,24}$')][string]$StorageAccountName,
     [ValidatePattern('^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$')][string]$ContainerName = 'drop',
-    [switch]$UseConsentedScopes,
     [switch]$SkipModuleInstall,
     [ValidatePattern('^[a-fA-F0-9]{40}$')][string]$RepositoryRevision
 )
@@ -15,6 +15,7 @@ param(
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 if ($TenantId -eq [Guid]::Empty) { throw 'Specify a real tenant GUID.' }
+if ($ClientId -eq [Guid]::Empty -and $PSBoundParameters.ContainsKey('ClientId')) { throw 'Specify a real application client GUID.' }
 if ($Upload -and -not $StorageAccountName) { throw 'Upload requires the approved StorageAccountName.' }
 
 $dependencies = @('Collect-IntuneEvidence.ps1','Export-IntuneEvidenceReports.ps1','Send-IntuneEvidence.ps1','IntuneReportNames.json')
@@ -46,8 +47,30 @@ if (-not (Get-Module -ListAvailable -Name Microsoft.Graph.Authentication)) {
 }
 Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
 $expectedTenant = $TenantId.ToString()
+$requiredScopes = @(
+    'DeviceManagementConfiguration.Read.All',
+    'DeviceManagementManagedDevices.Read.All',
+    'DeviceManagementApps.Read.All',
+    'DeviceManagementServiceConfig.Read.All',
+    'DeviceManagementRBAC.Read.All',
+    'Policy.Read.All',
+    'Group.Read.All',
+    'Member.Read.Hidden',
+    'User.Read.All',
+    'Device.Read.All',
+    'Organization.Read.All'
+)
 $context = Get-MgContext
 if ($context -and $context.TenantId -ine $expectedTenant) { throw 'A different Graph tenant is connected. Disconnect explicitly before continuing.' }
+if ($context -and $ClientId -ne [Guid]::Empty -and $context.ClientId -ine $ClientId.ToString()) {
+    throw 'The active Graph session uses a different application. Disconnect and rerun to sign in with the requested ClientId.'
+}
+if ($context -and $ClientId -ne [Guid]::Empty) {
+    $missingScopes = @($requiredScopes | Where-Object { $_ -notin @($context.Scopes) })
+    if ($missingScopes.Count) {
+        throw "The active app session is missing required delegated scopes: $($missingScopes -join ', '). Disconnect and sign in again after granting the app permissions."
+    }
+}
 $connectedHere = $false
 $label = $CustomerName -replace '[^A-Za-z0-9_-]', ''
 $runName = $label + '-IntuneEvidence-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,8)
@@ -56,22 +79,9 @@ $archivePath = Join-Path $OutputRoot "$runName.zip"
 $incomplete = $false
 try {
     if (-not $context) {
-        $scopes = @(
-            'DeviceManagementConfiguration.Read.All',
-            'DeviceManagementManagedDevices.Read.All',
-            'DeviceManagementApps.Read.All',
-            'DeviceManagementServiceConfig.Read.All',
-            'DeviceManagementRBAC.Read.All',
-            'Policy.Read.All',
-            'Group.Read.All',
-            'Member.Read.Hidden',
-            'RoleManagement.Read.Directory',
-            'User.Read.All',
-            'Device.Read.All',
-            'Organization.Read.All'
-        )
         $connect = @{TenantId=$expectedTenant;ContextScope='Process';UseDeviceAuthentication=$true;NoWelcome=$true}
-        if (-not $UseConsentedScopes) { $connect.Scopes = $scopes }
+        if ($ClientId -ne [Guid]::Empty) { $connect.ClientId = $ClientId.ToString() }
+        $connect.Scopes = $requiredScopes
         Write-Information 'Complete the device-code sign-in shown below. Do not pipe this command or start a transcript before sign-in.' -InformationAction Continue
         Connect-MgGraph @connect
         $connectedHere = $true
