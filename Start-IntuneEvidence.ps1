@@ -97,7 +97,7 @@ try {
     $configurationManifestPath = Join-Path $runDirectory 'configuration\coverage.json'
     if (-not (Test-Path -LiteralPath $configurationManifestPath)) { throw 'Configuration coverage manifest is missing.' }
     $configurationManifest = Get-Content -LiteralPath $configurationManifestPath -Raw | ConvertFrom-Json
-    if ($configurationManifest.throttleCircuitOpen) {
+    if ($configurationManifest.retryCircuitOpen -or $configurationManifest.throttleCircuitOpen) {
         $incomplete = $true
         $reportsDirectory = Join-Path $runDirectory 'reports'
         $null = New-Item -ItemType Directory -Path $reportsDirectory -ErrorAction Stop
@@ -106,7 +106,7 @@ try {
             startedUtc = [DateTime]::UtcNow.ToString('o')
             completedUtc = [DateTime]::UtcNow.ToString('o')
             runStatus = 'skipped'
-            skipReason = 'Configuration collection stopped after sustained Microsoft Graph HTTP 429 throttling.'
+            skipReason = if ($configurationManifest.stopReason) { $configurationManifest.stopReason } else { 'Configuration collection stopped by the Graph retry safeguard. See configuration\coverage.json for details.' }
             attemptedReports = 0
             failedReports = 0
             reports = @()
@@ -116,7 +116,7 @@ try {
             (ConvertTo-Json $reportManifest -Depth 10 -WarningAction Stop),
             [System.Text.UTF8Encoding]::new($false)
         )
-        Write-Warning 'Skipping report exports because Graph throttling stopped configuration collection.'
+        Write-Warning "Skipping report exports: $($reportManifest.skipReason)"
     } else {
         Write-Host 'Exporting Intune reports...' -ForegroundColor Cyan -InformationAction Continue
         $global:LASTEXITCODE = 0

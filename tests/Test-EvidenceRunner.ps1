@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateSet('local','bootstrap','partial','throttle','upload','wrong-tenant','wrong-client','missing-scope','missing-script-scope')][string]$Scenario = 'local'
+    [ValidateSet('local','bootstrap','partial','throttle','interleaved-throttle','sdk-exhaustion','upload','wrong-tenant','wrong-client','missing-scope','missing-script-scope')][string]$Scenario = 'local'
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
@@ -10,6 +10,18 @@ $fixture = @{
     Scenario=$Scenario; Tenant='11111111-1111-1111-1111-111111111111'; ClientId='22222222-2222-2222-2222-222222222222'
     Connected=$false; Connects=0; Disconnects=0; Downloads=0; Uploads=0; Gets=0; ReportExports=0
     Revision=('a'*40); Repository=$repository
+    RequestContext=[pscustomobject]@{MaxRetry=3}; Sleeps=0
+}
+function Get-MgRequestContext { $fixture.RequestContext }
+function Set-MgRequestContext {
+    [CmdletBinding()]
+    param([int]$MaxRetry)
+    $fixture.RequestContext.MaxRetry=$MaxRetry
+}
+function Start-Sleep {
+    param([int]$Seconds)
+    if ($fixture.Scenario -notin @('throttle','interleaved-throttle') -or $Seconds -ne 7) { throw 'Unexpected retry delay' }
+    $fixture.Sleeps++
 }
 if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-script-scope')) { $fixture.Connected=$true }
 function Get-Module {
@@ -53,22 +65,33 @@ function Invoke-MgGraphRequest {
     param($Method,$Uri,$OutputType,$Body,$ContentType,$StatusCodeVariable,$ResponseHeadersVariable,[switch]$SkipHttpErrorCheck)
     if ($OutputType -ne 'PSObject') { throw 'Unexpected Graph output format' }
     if ($Method -eq 'POST') {
+        if ($fixture.RequestContext.MaxRetry -ne 3) { throw 'SDK retry setting was not restored before report exports.' }
         $fixture.ReportExports++
         if ($Uri -ne 'https://graph.microsoft.com/beta/deviceManagement/reports/exportJobs' -or $ContentType -ne 'application/json' -or -not ($Body | ConvertFrom-Json).reportName) { throw 'Unexpected Graph write' }
         return [pscustomobject]@{id='test';status='completed';url='https://mock.blob.core.windows.net/report/test.zip?sig=SYNTHETIC'}
     }
     if ($Method -ne 'GET') { throw 'Unexpected method' }
+    if ($fixture.RequestContext.MaxRetry -ne 0) { throw 'SDK retries were not disabled during configuration collection.' }
     $fixture.Gets++
-    if ($fixture.Scenario -eq 'throttle') {
-        $exception = [System.InvalidOperationException]::new("Too many retries performed. More than 3 retries encountered. HTTP 429 Too Many Requests.")
+    if ($fixture.Scenario -eq 'sdk-exhaustion' -and $Uri -match '/deviceConfigurations/[^/]+/deviceStatuses$') {
+        $exception = [System.InvalidOperationException]::new('Too many retries performed. More than 3 retries encountered while sending the request.')
         $exception.Data['GraphRequestId'] = 'runner-throttle-exhausted'
         throw $exception
+    }
+    if ($fixture.Scenario -eq 'throttle' -or
+        ($fixture.Scenario -eq 'interleaved-throttle' -and $Uri -match '/deviceConfigurations/[^/]+/deviceStatuses$')) {
+        Set-Variable -Name $StatusCodeVariable -Value 429 -Scope 1
+        Set-Variable -Name $ResponseHeadersVariable -Value @{'Retry-After'='7';'request-id'='runner-429'} -Scope 1
+        return [pscustomobject]@{error=[pscustomobject]@{code='TooManyRequests';message='Synthetic throttling'}}
     }
     if ($StatusCodeVariable) { Set-Variable -Name $StatusCodeVariable -Value 200 -Scope 1 }
     if ($ResponseHeadersVariable) { Set-Variable -Name $ResponseHeadersVariable -Value @{} -Scope 1 }
     if ($fixture.Scenario -eq 'partial' -and $Uri -like '*/assignmentFilters') {
         if ($StatusCodeVariable) { Set-Variable -Name $StatusCodeVariable -Value 403 -Scope 1 }
         return [pscustomobject]@{error=[pscustomobject]@{code='Forbidden';message='Simulated access denied'}}
+    }
+    if ($fixture.Scenario -in @('sdk-exhaustion','interleaved-throttle') -and $Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/deviceConfigurations') {
+        return [pscustomobject]@{ value = @(1..4 | ForEach-Object { [pscustomobject]@{ id = "legacy$_"; displayName = "Legacy policy $_" } }) }
     }
     [pscustomobject]@{value=@()}
 }
@@ -116,29 +139,52 @@ if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-scrip
     if (-not $failure -or $fixture.Gets -or (Test-Path -LiteralPath $OutputDirectory)) { throw "Invalid existing session ($Scenario) was not blocked before collection" }
 } else {
     if ($failure) { throw $failure }
-    if ($fixture.Connects -ne 1 -or $fixture.Disconnects -ne 1 -or $fixture.Gets -lt 1) { throw 'Authentication lifecycle or collection was not exercised' }
+    if ($fixture.Connects -ne 1 -or $fixture.Disconnects -ne 1 -or $fixture.Gets -lt 1 -or $fixture.RequestContext.MaxRetry -ne 3) { throw 'Authentication lifecycle or SDK retry-setting restoration failed' }
     $archives=@(Get-ChildItem -LiteralPath $OutputDirectory -Filter '*.zip')
     if ($archives.Count -ne 1) { throw 'Expected one output archive' }
     $archive=[IO.Compression.ZipFile]::OpenRead($archives[0].FullName)
     try {
         $entries=@($archive.Entries | ForEach-Object { $_.FullName.Replace('\','/') })
         if ('configuration/coverage.json' -notin $entries -or 'reports/coverage.json' -notin $entries) { throw 'Coverage manifests missing from archive' }
-        if ($Scenario -eq 'throttle') {
+        if ($Scenario -in @('throttle','interleaved-throttle','sdk-exhaustion')) {
             $configurationEntry = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq 'configuration/coverage.json' })[0]
             $reportsEntry = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq 'reports/coverage.json' })[0]
             $configurationReader = [IO.StreamReader]::new($configurationEntry.Open())
             try { $configurationManifest = $configurationReader.ReadToEnd() | ConvertFrom-Json } finally { $configurationReader.Dispose() }
             $reportsReader = [IO.StreamReader]::new($reportsEntry.Open())
             try { $reportsManifest = $reportsReader.ReadToEnd() | ConvertFrom-Json } finally { $reportsReader.Dispose() }
-            if (-not $configurationManifest.throttleCircuitOpen -or $configurationManifest.runStatus -ne 'incomplete') { throw 'Throttled configuration evidence was not archived as incomplete.' }
+            if (-not $configurationManifest.retryCircuitOpen -or $configurationManifest.runStatus -ne 'incomplete') { throw 'Configuration evidence stopped by the retry safeguard was not archived as incomplete.' }
             if ($reportsManifest.runStatus -ne 'skipped' -or $reportsManifest.attemptedReports -ne 0 -or
-                $reportsManifest.skipReason -notmatch '429' -or $fixture.ReportExports -ne 0 -or $fixture.Gets -ne 3) {
-                throw 'Report exports were not skipped after the throttling circuit opened.'
+                $reportsManifest.skipReason -ne $configurationManifest.stopReason -or $fixture.ReportExports -ne 0) {
+                throw 'Report exports were not skipped with the actual configuration stop reason.'
+            }
+            if ($Scenario -eq 'throttle' -and ($fixture.Gets -ne 12 -or $fixture.Sleeps -ne 9 -or
+                -not $configurationManifest.throttleCircuitOpen -or $reportsManifest.skipReason -notmatch '429')) {
+                throw 'Confirmed 429 throttling did not stop after three failed requests with three collector retries each.'
+            }
+            if ($Scenario -eq 'interleaved-throttle' -and ($fixture.Sleeps -ne 9 -or
+                $configurationManifest.throttleFailures -ne 3 -or -not $configurationManifest.throttleCircuitOpen -or
+                $fixture.Gets -ne ($configurationManifest.requests.Count + 9) -or
+                $configurationManifest.requests[-1].name -ne 'deviceConfigurations/legacy3/deviceStatuses')) {
+                throw 'Successful requests masked repeated terminal HTTP 429 failures.'
+            }
+            if ($Scenario -in @('throttle','interleaved-throttle') -and @($configurationManifest.requests | Where-Object {
+                $_.status -ne 'complete'
+            } | Where-Object {
+                $_.httpStatusOnFailure -ne 429 -or $_.retryAfterOnFailure -ne '7' -or $_.graphRequestId -ne 'runner-429'
+            }).Count) {
+                throw 'The raw HTTP status, Retry-After or request ID was not preserved.'
+            }
+            if ($Scenario -eq 'sdk-exhaustion' -and ($configurationManifest.throttleCircuitOpen -or
+                $configurationManifest.sdkRetryExhaustionFailures -ne 3 -or $reportsManifest.skipReason -notmatch 'SDK' -or
+                $reportsManifest.skipReason -match '429' -or
+                $configurationManifest.requests[-1].name -ne 'deviceConfigurations/legacy3/deviceStatuses')) {
+                throw 'Status-less SDK exhaustion did not stop interleaved requests accurately.'
             }
         }
     } finally { $archive.Dispose() }
-    if ($Scenario -in @('partial','throttle') -and $code -ne 2) { throw 'Partial evidence did not propagate exit 2' }
-    if ($Scenario -notin @('partial','throttle') -and $code) { throw 'Successful runner returned failure' }
+    if ($Scenario -in @('partial','throttle','interleaved-throttle','sdk-exhaustion') -and $code -ne 2) { throw 'Partial evidence did not propagate exit 2' }
+    if ($Scenario -notin @('partial','throttle','interleaved-throttle','sdk-exhaustion') -and $code) { throw 'Successful runner returned failure' }
     if ($Scenario -eq 'bootstrap' -and $fixture.Downloads -ne 5) { throw 'Remote launcher did not pin all five downloads to one revision' }
     if ($Scenario -eq 'upload' -and $fixture.Uploads -ne 1) { throw 'Optional upload was not exercised' }
 }

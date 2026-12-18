@@ -15,9 +15,19 @@ $uriJournalPath = Join-Path $workRoot 'mock-requests.txt'
 $sleepJournalPath = Join-Path $workRoot 'mock-sleeps.txt'
 
 $driver = @'
-param([switch]$ThrottleAllGraphRequests)
+param([switch]$ThrottleAllGraphRequests, [switch]$SdkExhaustion)
 $ErrorActionPreference = 'Stop'
 $global:mockThrottleAllGraphRequests = $ThrottleAllGraphRequests.IsPresent
+$global:mockSdkExhaustion = $SdkExhaustion.IsPresent
+$global:mockRequestContext = [pscustomobject]@{ MaxRetry = 3 }
+
+function Get-MgRequestContext { $global:mockRequestContext }
+
+function Set-MgRequestContext {
+    [CmdletBinding()]
+    param([int]$MaxRetry)
+    $global:mockRequestContext.MaxRetry = $MaxRetry
+}
 
 function Get-MgContext {
     [pscustomobject]@{
@@ -41,17 +51,23 @@ function Invoke-MgGraphRequest {
     if ($Method -ne 'GET' -or $OutputType -ne 'PSObject' -or -not $SkipHttpErrorCheck) {
         throw 'Unexpected Graph request options.'
     }
+    if ($global:mockRequestContext.MaxRetry -ne 0) { throw 'SDK retries were not disabled during configuration collection.' }
     [System.IO.File]::AppendAllText('__URIS__', "$Uri$([Environment]::NewLine)")
     if ($global:mockThrottleAllGraphRequests) {
         $exception = [System.InvalidOperationException]::new("Too many retries performed. More than 3 retries encountered. HTTP 429 Too Many Requests.")
         $exception.Data['GraphRequestId'] = 'request-throttle-exhausted'
         throw $exception
     }
+    if ($global:mockSdkExhaustion -and $Uri -match '/deviceConfigurations/[^/]+/deviceStatuses$') {
+        throw [System.InvalidOperationException]::new('Too many retries performed. More than 3 retries encountered while sending the request.')
+    }
     $status = 200
     $headers = @{ 'request-id' = 'request-200' }
     $response = [pscustomobject]@{ value = @() }
 
-    if ($Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/configurationPolicies') {
+    if ($global:mockSdkExhaustion -and $Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/deviceConfigurations') {
+        $response = [pscustomobject]@{ value = @(1..4 | ForEach-Object { [pscustomobject]@{ id = "legacy$_"; displayName = "Legacy policy $_" } }) }
+    } elseif ($Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/configurationPolicies') {
         $response = [pscustomobject]@{ value = @([pscustomobject]@{ id = 'policyA'; displayName = 'Test policy' }) }
     } elseif ($Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/configurationPolicies/policyA') {
         $response = [pscustomobject]@{ id = 'policyA'; displayName = 'Test policy'; roleScopeTagIds = @() }
@@ -121,6 +137,7 @@ function Invoke-MgGraphRequest {
 }
 
 & '__COLLECTOR__' -TenantId '__TENANT__' -OutputDirectory '__OUTPUT__'
+if ($global:mockRequestContext.MaxRetry -ne 3) { throw 'The original SDK retry setting was not restored.' }
 exit $LASTEXITCODE
 '@
 $driver = $driver.Replace('__TENANT__', $tenantId).
@@ -166,6 +183,9 @@ try {
     if ($assignmentFilters.Count -ne 1 -or $assignmentFilters[0].status -ne 'complete') {
         throw 'A throttled request did not recover and complete.'
     }
+    if ($manifest.throttleFailures -ne 0 -or $manifest.retryCircuitOpen) {
+        throw 'A recovered 429 response was incorrectly counted as a terminal failure.'
+    }
     $requestedUris = @(Get-Content -LiteralPath $uriJournalPath)
     $missingGroupUris = @($requestedUris | Where-Object { $_ -match [regex]::Escape($userId) })
     if ($missingGroupUris.Count) { throw 'A user entraObjectId was incorrectly enumerated as a group.' }
@@ -199,6 +219,32 @@ try {
     }
     if (Test-Path -LiteralPath (Join-Path $workRoot 'throttled-sleeps.txt')) {
         throw 'The collector added retry delays after the Graph SDK reported exhausted retries.'
+    }
+
+    $sdkOutputDirectory = Join-Path $workRoot 'sdk-exhaustion-evidence'
+    $sdkDriverPath = Join-Path $workRoot 'Invoke-SdkExhaustionCollector.ps1'
+    $sdkDriver = $driver.Replace($outputDirectory, $sdkOutputDirectory).
+        Replace($uriJournalPath, (Join-Path $workRoot 'sdk-requests.txt')).
+        Replace($sleepJournalPath, (Join-Path $workRoot 'sdk-sleeps.txt'))
+    [System.IO.File]::WriteAllText($sdkDriverPath, $sdkDriver, [System.Text.UTF8Encoding]::new($false))
+    $sdkResult = @(& $powershell -NoProfile -File $sdkDriverPath -SdkExhaustion 2>&1)
+    if ($LASTEXITCODE -ne 2) { throw "SDK exhaustion did not return exit code 2. Output: $($sdkResult -join [Environment]::NewLine)" }
+    $sdkManifest = Get-Content -LiteralPath (Join-Path $sdkOutputDirectory 'coverage.json') -Raw | ConvertFrom-Json
+    $sdkJournal = @(Get-Content -LiteralPath (Join-Path $sdkOutputDirectory 'requests.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    $sdkUris = @(Get-Content -LiteralPath (Join-Path $workRoot 'sdk-requests.txt'))
+    $sdkFailures = @($sdkManifest.requests | Where-Object { $_.error -like 'Too many retries performed*' })
+    if (-not $sdkManifest.retryCircuitOpen -or $sdkManifest.throttleCircuitOpen -or $sdkManifest.runStatus -ne 'incomplete' -or
+        $sdkFailures.Count -ne 3 -or $sdkManifest.sdkRetryExhaustionFailures -ne 3 -or
+        $sdkManifest.stopReason -notmatch 'SDK' -or $sdkManifest.stopReason -match '429') {
+        throw 'Status-less SDK exhaustion did not stop after three failures interleaved with successful requests.'
+    }
+    if (@($sdkFailures | Where-Object { $null -ne $_.httpStatusOnFailure -or -not $_.sdkRetriesExhausted }).Count) {
+        throw 'Status-less SDK exhaustion was mislabeled as an HTTP error or not identified.'
+    }
+    if ($sdkJournal.Count -ne $sdkManifest.requests.Count -or
+        $sdkUris[-1] -ne 'https://graph.microsoft.com/beta/deviceManagement/deviceConfigurations/legacy3/deviceStatuses' -or
+        (Test-Path -LiteralPath (Join-Path $workRoot 'sdk-sleeps.txt'))) {
+        throw 'SDK exhaustion did not preserve the request journal or stop further requests/retries.'
     }
     Write-Output 'PASS collector HTTP status, retry, count, group classification, 404, journal, and throttling circuit'
 } finally {

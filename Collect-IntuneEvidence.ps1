@@ -22,9 +22,12 @@ $membershipWarnings = [System.Collections.Generic.List[object]]::new()
 $enumeratedGroups = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $started = [DateTime]::UtcNow.ToString('o')
 $manifestPath = Join-Path $root.FullName 'coverage.json'
-$script:consecutiveGraphThrottleFailures = 0
+$script:graphThrottleFailures = 0
 $script:graphThrottleCircuitOpen = $false
-$script:consecutiveGraphThrottleFailureLimit = 3
+$script:graphThrottleFailureLimit = 3
+$script:sdkRetryExhaustionFailures = 0
+$script:graphRetryCircuitOpen = $false
+$script:collectionStopReason = $null
 
 function Save-Json {
     param([string]$Path, $Value)
@@ -120,6 +123,7 @@ function Get-GraphErrorDetails {
         requestId = $requestId
         graphCode = $graphCode
         graphMessage = $graphMessage
+        sdkRetriesExhausted = ($ErrorRecord -and $ErrorRecord.Exception.ToString() -match '(?i)too many retries performed|more than \d+ retries encountered')
     }
 }
 
@@ -132,6 +136,10 @@ function Save-CoverageManifest {
         completedUtc = if ($RunStatus -eq 'in-progress') { $null } else { [DateTime]::UtcNow.ToString('o') }
         runStatus = $RunStatus
         throttleCircuitOpen = $script:graphThrottleCircuitOpen
+        retryCircuitOpen = $script:graphRetryCircuitOpen
+        throttleFailures = $script:graphThrottleFailures
+        sdkRetryExhaustionFailures = $script:sdkRetryExhaustionFailures
+        stopReason = $script:collectionStopReason
         authenticatedAccount = $context.Account
         grantedScopes = @($context.Scopes)
         apiStatus = if ($incompleteRequests -or $membershipWarnings.Count) { 'incomplete' } else { 'listed-requests-completed' }
@@ -154,9 +162,11 @@ function Save-CoverageManifest {
 }
 
 function Register-GraphThrottleFailure {
-    $script:consecutiveGraphThrottleFailures++
-    if ($script:consecutiveGraphThrottleFailures -ge $script:consecutiveGraphThrottleFailureLimit) {
+    $script:graphThrottleFailures++
+    if ($script:graphThrottleFailures -ge $script:graphThrottleFailureLimit) {
         $script:graphThrottleCircuitOpen = $true
+        $script:graphRetryCircuitOpen = $true
+        $script:collectionStopReason = 'Three Microsoft Graph requests failed with HTTP 429 after bounded retry handling during this run.'
     }
 }
 
@@ -165,6 +175,7 @@ function Invoke-GraphRead {
     $maxRetries = 3
     for ($attempt = 0; ; $attempt++) {
         $statusCode = 0
+        $responseStatusCode = $null
         $responseHeaders = $null
         $response = $null
         try {
@@ -174,7 +185,6 @@ function Invoke-GraphRead {
             if ($responseStatusCode -is [Enum]) { $statusCode = [int]$responseStatusCode }
             else { [void][int]::TryParse([string]$responseStatusCode, [ref]$statusCode) }
             if ($statusCode -ge 200 -and $statusCode -lt 300) {
-                $script:consecutiveGraphThrottleFailures = 0
                 return $response
             }
             $details = Get-GraphErrorDetails -Response $response -Headers $responseHeaders -StatusCode $statusCode
@@ -189,10 +199,13 @@ function Invoke-GraphRead {
             $errorRecord = $_
             $details = Get-GraphErrorDetails -ErrorRecord $errorRecord -Response $response -Headers $responseHeaders -StatusCode $statusCode
             $retryable = $details.statusCode -in @(408,429,500,502,503,504)
-            $sdkRetriesExhausted = $errorRecord.Exception.ToString() -match '(?i)too many retries performed|more than \d+ retries encountered'
-            if ($sdkRetriesExhausted) {
+            if ($details.sdkRetriesExhausted) {
                 if ($details.statusCode -eq 429) { Register-GraphThrottleFailure }
-                else { $script:consecutiveGraphThrottleFailures = 0 }
+                $script:sdkRetryExhaustionFailures++
+                if ($script:sdkRetryExhaustionFailures -ge 3 -and -not $script:graphRetryCircuitOpen) {
+                    $script:graphRetryCircuitOpen = $true
+                    $script:collectionStopReason = 'The Graph SDK exhausted its retries on three requests during this run. The underlying HTTP status is recorded only when available.'
+                }
                 throw
             }
             $exception = $errorRecord.Exception
@@ -207,7 +220,6 @@ function Invoke-GraphRead {
             }
             if (-not $retryable -or $attempt -ge $maxRetries) {
                 if ($details.statusCode -eq 429) { Register-GraphThrottleFailure }
-                else { $script:consecutiveGraphThrottleFailures = 0 }
                 throw
             }
             $delay = [int][Math]::Min(60, [Math]::Pow(2, $attempt + 1))
@@ -253,6 +265,8 @@ function Get-Collection {
     $failure = $null
     $code = $null
     $requestId = $null
+    $retryAfter = $null
+    $sdkRetriesExhausted = $false
     $expectedCount = $null
     $countRequested = $Uri -match '(?i)(?:\?|&)(?:%24|\$)count=true(?:&|$)'
     $requestStarted = [DateTime]::UtcNow.ToString('o')
@@ -288,6 +302,8 @@ function Get-Collection {
         $details = Get-GraphErrorDetails -ErrorRecord $_
         if ($details.statusCode) { $code = $details.statusCode }
         $requestId = $details.requestId
+        $retryAfter = $details.retryAfter
+        $sdkRetriesExhausted = $details.sdkRetriesExhausted
         Write-Warning ("Collection failed for {0}: {1}" -f $Name, $failure)
     }
     if (-not $failure -and $null -ne $expectedCount -and $items.Count -ne $expectedCount) {
@@ -306,6 +322,8 @@ function Get-Collection {
         serverCount = $expectedCount
         httpStatusOnFailure = $code
         graphRequestId = $requestId
+        retryAfterOnFailure = $retryAfter
+        sdkRetriesExhausted = $sdkRetriesExhausted
         startedUtc = $requestStarted
         completedUtc = [DateTime]::UtcNow.ToString('o')
         error = $failure
@@ -314,13 +332,13 @@ function Get-Collection {
     [System.IO.File]::AppendAllText((Join-Path $root.FullName 'requests.jsonl'),
         ((ConvertTo-Json -InputObject $record -Compress -Depth 10) + [Environment]::NewLine),
         [System.Text.UTF8Encoding]::new($false))
-    if ($script:graphThrottleCircuitOpen) {
+    if ($script:graphRetryCircuitOpen) {
         Save-Json -Path (Join-Path $root.FullName 'assignment-targets.json') -Value @($assignmentTargets.ToArray())
         Save-Json -Path (Join-Path $root.FullName 'membership-warnings.json') -Value @($membershipWarnings.ToArray())
         Save-CoverageManifest -RunStatus 'incomplete'
-        Write-Warning 'Microsoft Graph throttling persisted across three consecutive requests. Stopping collection to prevent further retries; partial evidence and the request journal have been preserved.'
-        $stop = [System.InvalidOperationException]::new('Configuration collection stopped after sustained Microsoft Graph throttling.')
-        $stop.Data['GraphThrottleCircuitOpen'] = $true
+        Write-Warning "$($script:collectionStopReason) Stopping collection; partial evidence and the request journal have been preserved."
+        $stop = [System.InvalidOperationException]::new($script:collectionStopReason)
+        $stop.Data['GraphRetryCircuitOpen'] = $true
         throw $stop
     }
     if ($coverage.Count % 25 -eq 0) { Save-CoverageManifest -RunStatus 'in-progress' }
@@ -407,7 +425,10 @@ $families = @(
     @{ name='conditionalAccessPolicies'; path='identity/conditionalAccess/policies'; children=@() }
 )
 
+$previousMaxRetry = [int](Get-MgRequestContext).MaxRetry
 try {
+Set-MgRequestContext -MaxRetry 0 -ErrorAction Stop | Out-Null
+Write-Host 'Using collector-managed Graph retries; SDK retries are disabled during configuration collection.' -ForegroundColor Cyan -InformationAction Continue
 foreach ($family in $families) {
     Write-Host "Collecting $($family.name)" -ForegroundColor Green -InformationAction Continue
     $base = "https://graph.microsoft.com/beta/$($family.path)"
@@ -556,7 +577,9 @@ foreach ($device in $managedDevices) {
     }
 }
 } catch {
-    if (-not ($_.Exception.Data -and $_.Exception.Data.Contains('GraphThrottleCircuitOpen'))) { throw }
+    if (-not ($_.Exception.Data -and $_.Exception.Data.Contains('GraphRetryCircuitOpen'))) { throw }
+} finally {
+    Set-MgRequestContext -MaxRetry $previousMaxRetry -ErrorAction Stop | Out-Null
 }
 
 $incomplete = @($coverage | Where-Object { $_.status -ne 'complete' }).Count
