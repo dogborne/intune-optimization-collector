@@ -15,7 +15,9 @@ $uriJournalPath = Join-Path $workRoot 'mock-requests.txt'
 $sleepJournalPath = Join-Path $workRoot 'mock-sleeps.txt'
 
 $driver = @'
+param([switch]$ThrottleAllGraphRequests)
 $ErrorActionPreference = 'Stop'
+$global:mockThrottleAllGraphRequests = $ThrottleAllGraphRequests.IsPresent
 
 function Get-MgContext {
     [pscustomobject]@{
@@ -40,6 +42,11 @@ function Invoke-MgGraphRequest {
         throw 'Unexpected Graph request options.'
     }
     [System.IO.File]::AppendAllText('__URIS__', "$Uri$([Environment]::NewLine)")
+    if ($global:mockThrottleAllGraphRequests) {
+        $exception = [System.InvalidOperationException]::new("Too many retries performed. More than 3 retries encountered. HTTP 429 Too Many Requests.")
+        $exception.Data['GraphRequestId'] = 'request-throttle-exhausted'
+        throw $exception
+    }
     $status = 200
     $headers = @{ 'request-id' = 'request-200' }
     $response = [pscustomobject]@{ value = @() }
@@ -114,6 +121,7 @@ function Invoke-MgGraphRequest {
 }
 
 & '__COLLECTOR__' -TenantId '__TENANT__' -OutputDirectory '__OUTPUT__'
+exit $LASTEXITCODE
 '@
 $driver = $driver.Replace('__TENANT__', $tenantId).
     Replace('__GROUP__', $groupId).
@@ -170,7 +178,29 @@ try {
         throw 'Retry-After was not honored for the retry.'
     }
     if ($journal.Count -ne $manifest.requests.Count) { throw 'The request journal and coverage manifest do not reconcile.' }
-    Write-Output 'PASS collector HTTP status, retry, count, group classification, 404, and journal'
+
+    $throttledOutputDirectory = Join-Path $workRoot 'throttled-evidence'
+    $throttledDriverPath = Join-Path $workRoot 'Invoke-ThrottledCollector.ps1'
+    $throttledDriver = $driver.Replace($outputDirectory, $throttledOutputDirectory).
+        Replace($uriJournalPath, (Join-Path $workRoot 'throttled-requests.txt')).
+        Replace($sleepJournalPath, (Join-Path $workRoot 'throttled-sleeps.txt'))
+    [System.IO.File]::WriteAllText($throttledDriverPath, $throttledDriver, [System.Text.UTF8Encoding]::new($false))
+    $throttledResult = @(& $powershell -NoProfile -File $throttledDriverPath -ThrottleAllGraphRequests 2>&1)
+    if ($LASTEXITCODE -ne 2) { throw "Sustained throttling did not stop with exit code 2 (actual: $LASTEXITCODE). Output: $($throttledResult -join [Environment]::NewLine)" }
+    $throttledManifest = Get-Content -LiteralPath (Join-Path $throttledOutputDirectory 'coverage.json') -Raw | ConvertFrom-Json
+    $throttledJournal = @(Get-Content -LiteralPath (Join-Path $throttledOutputDirectory 'requests.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    $throttledUris = @(Get-Content -LiteralPath (Join-Path $workRoot 'throttled-requests.txt'))
+    if (-not $throttledManifest.throttleCircuitOpen -or $throttledManifest.runStatus -ne 'incomplete' -or
+        $throttledManifest.requests.Count -ne 3 -or $throttledJournal.Count -ne 3 -or $throttledUris.Count -ne 3) {
+        throw 'Sustained throttling did not preserve exactly three failed requests and an open-circuit manifest.'
+    }
+    if (@($throttledManifest.requests | Where-Object { $_.httpStatusOnFailure -ne 429 }).Count -ne 0) {
+        throw "The throttling circuit did not preserve HTTP 429 for every failed request: $(($throttledManifest.requests | ForEach-Object { "$($_.name)=$($_.httpStatusOnFailure)" }) -join ', ')."
+    }
+    if (Test-Path -LiteralPath (Join-Path $workRoot 'throttled-sleeps.txt')) {
+        throw 'The collector added retry delays after the Graph SDK reported exhausted retries.'
+    }
+    Write-Output 'PASS collector HTTP status, retry, count, group classification, 404, journal, and throttling circuit'
 } finally {
     if (Test-Path -LiteralPath $workRoot) { Remove-Item -LiteralPath $workRoot -Recurse -Force }
 }

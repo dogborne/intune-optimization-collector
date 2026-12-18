@@ -94,12 +94,36 @@ try {
     & (Join-Path $scriptDirectory 'Collect-IntuneEvidence.ps1') -TenantId $expectedTenant -OutputDirectory (Join-Path $runDirectory 'configuration')
     if ($LASTEXITCODE -eq 2) { $incomplete = $true }
     elseif ($LASTEXITCODE -ne 0) { throw "Configuration collector exited with code $LASTEXITCODE." }
-    if (-not (Test-Path -LiteralPath (Join-Path $runDirectory 'configuration\coverage.json'))) { throw 'Configuration coverage manifest is missing.' }
-    Write-Host 'Exporting Intune reports...' -ForegroundColor Cyan -InformationAction Continue
-    $global:LASTEXITCODE = 0
-    & (Join-Path $scriptDirectory 'Export-IntuneEvidenceReports.ps1') -TenantId $expectedTenant -OutputDirectory (Join-Path $runDirectory 'reports')
-    if ($LASTEXITCODE -eq 2) { $incomplete = $true }
-    elseif ($LASTEXITCODE -ne 0) { throw "Report exporter exited with code $LASTEXITCODE." }
+    $configurationManifestPath = Join-Path $runDirectory 'configuration\coverage.json'
+    if (-not (Test-Path -LiteralPath $configurationManifestPath)) { throw 'Configuration coverage manifest is missing.' }
+    $configurationManifest = Get-Content -LiteralPath $configurationManifestPath -Raw | ConvertFrom-Json
+    if ($configurationManifest.throttleCircuitOpen) {
+        $incomplete = $true
+        $reportsDirectory = Join-Path $runDirectory 'reports'
+        $null = New-Item -ItemType Directory -Path $reportsDirectory -ErrorAction Stop
+        $reportManifest = [ordered]@{
+            tenantId = $expectedTenant
+            startedUtc = [DateTime]::UtcNow.ToString('o')
+            completedUtc = [DateTime]::UtcNow.ToString('o')
+            runStatus = 'skipped'
+            skipReason = 'Configuration collection stopped after sustained Microsoft Graph HTTP 429 throttling.'
+            attemptedReports = 0
+            failedReports = 0
+            reports = @()
+        }
+        [IO.File]::WriteAllText(
+            (Join-Path $reportsDirectory 'coverage.json'),
+            (ConvertTo-Json $reportManifest -Depth 10 -WarningAction Stop),
+            [System.Text.UTF8Encoding]::new($false)
+        )
+        Write-Warning 'Skipping report exports because Graph throttling stopped configuration collection.'
+    } else {
+        Write-Host 'Exporting Intune reports...' -ForegroundColor Cyan -InformationAction Continue
+        $global:LASTEXITCODE = 0
+        & (Join-Path $scriptDirectory 'Export-IntuneEvidenceReports.ps1') -TenantId $expectedTenant -OutputDirectory (Join-Path $runDirectory 'reports')
+        if ($LASTEXITCODE -eq 2) { $incomplete = $true }
+        elseif ($LASTEXITCODE -ne 0) { throw "Report exporter exited with code $LASTEXITCODE." }
+    }
     if (-not (Test-Path -LiteralPath (Join-Path $runDirectory 'reports\coverage.json'))) { throw 'Report coverage manifest is missing.' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($runDirectory,$archivePath)

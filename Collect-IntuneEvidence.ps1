@@ -22,6 +22,9 @@ $membershipWarnings = [System.Collections.Generic.List[object]]::new()
 $enumeratedGroups = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $started = [DateTime]::UtcNow.ToString('o')
 $manifestPath = Join-Path $root.FullName 'coverage.json'
+$script:consecutiveGraphThrottleFailures = 0
+$script:graphThrottleCircuitOpen = $false
+$script:consecutiveGraphThrottleFailureLimit = 3
 
 function Save-Json {
     param([string]$Path, $Value)
@@ -93,6 +96,12 @@ function Get-GraphErrorDetails {
         }
         $exception = $exception.InnerException
     }
+    if ($code -eq 0 -and $ErrorRecord) {
+        $exceptionText = $ErrorRecord.Exception.ToString()
+        if ($exceptionText -match '(?i)(?:HTTP(?:/\d(?:\.\d)?)?\s*|status code(?:\s+of)?\s*)(408|429|500|502|503|504)\b') {
+            $code = [int]$Matches[1]
+        }
+    }
     $graphError = $null
     if ($Response -is [System.Collections.IDictionary]) { $graphError = $Response['error'] }
     elseif ($Response -and $Response.PSObject.Properties['error']) { $graphError = $Response.error }
@@ -122,6 +131,7 @@ function Save-CoverageManifest {
         startedUtc = $started
         completedUtc = if ($RunStatus -eq 'in-progress') { $null } else { [DateTime]::UtcNow.ToString('o') }
         runStatus = $RunStatus
+        throttleCircuitOpen = $script:graphThrottleCircuitOpen
         authenticatedAccount = $context.Account
         grantedScopes = @($context.Scopes)
         apiStatus = if ($incompleteRequests -or $membershipWarnings.Count) { 'incomplete' } else { 'listed-requests-completed' }
@@ -143,6 +153,13 @@ function Save-CoverageManifest {
     })
 }
 
+function Register-GraphThrottleFailure {
+    $script:consecutiveGraphThrottleFailures++
+    if ($script:consecutiveGraphThrottleFailures -ge $script:consecutiveGraphThrottleFailureLimit) {
+        $script:graphThrottleCircuitOpen = $true
+    }
+}
+
 function Invoke-GraphRead {
     param([string]$Uri)
     $maxRetries = 3
@@ -157,6 +174,7 @@ function Invoke-GraphRead {
             if ($responseStatusCode -is [Enum]) { $statusCode = [int]$responseStatusCode }
             else { [void][int]::TryParse([string]$responseStatusCode, [ref]$statusCode) }
             if ($statusCode -ge 200 -and $statusCode -lt 300) {
+                $script:consecutiveGraphThrottleFailures = 0
                 return $response
             }
             $details = Get-GraphErrorDetails -Response $response -Headers $responseHeaders -StatusCode $statusCode
@@ -171,6 +189,12 @@ function Invoke-GraphRead {
             $errorRecord = $_
             $details = Get-GraphErrorDetails -ErrorRecord $errorRecord -Response $response -Headers $responseHeaders -StatusCode $statusCode
             $retryable = $details.statusCode -in @(408,429,500,502,503,504)
+            $sdkRetriesExhausted = $errorRecord.Exception.ToString() -match '(?i)too many retries performed|more than \d+ retries encountered'
+            if ($sdkRetriesExhausted) {
+                if ($details.statusCode -eq 429) { Register-GraphThrottleFailure }
+                else { $script:consecutiveGraphThrottleFailures = 0 }
+                throw
+            }
             $exception = $errorRecord.Exception
             for ($depth = 0; $exception -and $depth -lt 8; $depth++) {
                 if ($exception -is [System.TimeoutException] -or
@@ -181,13 +205,18 @@ function Invoke-GraphRead {
                 }
                 $exception = $exception.InnerException
             }
-            if (-not $retryable -or $attempt -ge $maxRetries) { throw }
+            if (-not $retryable -or $attempt -ge $maxRetries) {
+                if ($details.statusCode -eq 429) { Register-GraphThrottleFailure }
+                else { $script:consecutiveGraphThrottleFailures = 0 }
+                throw
+            }
             $delay = [int][Math]::Min(60, [Math]::Pow(2, $attempt + 1))
             if ($details.retryAfter) {
                 $retrySeconds = 0
                 $retryDate = [DateTimeOffset]::MinValue
                 if ([int]::TryParse($details.retryAfter, [ref]$retrySeconds)) {
                     if ($retrySeconds -gt 120) {
+                        if ($details.statusCode -eq 429) { Register-GraphThrottleFailure }
                         $failure = [System.InvalidOperationException]::new("Microsoft Graph requested a Retry-After of $retrySeconds seconds; automatic waits are limited to 120 seconds. Retry this collection later.")
                         $failure.Data['GraphHttpStatus'] = $details.statusCode
                         $failure.Data['GraphRetryAfter'] = $details.retryAfter
@@ -198,6 +227,7 @@ function Invoke-GraphRead {
                 } elseif ([DateTimeOffset]::TryParse($details.retryAfter, [ref]$retryDate)) {
                     $retrySeconds = [int][Math]::Ceiling(($retryDate - [DateTimeOffset]::UtcNow).TotalSeconds)
                     if ($retrySeconds -gt 120) {
+                        if ($details.statusCode -eq 429) { Register-GraphThrottleFailure }
                         $failure = [System.InvalidOperationException]::new("Microsoft Graph requested a Retry-After of $retrySeconds seconds; automatic waits are limited to 120 seconds. Retry this collection later.")
                         $failure.Data['GraphHttpStatus'] = $details.statusCode
                         $failure.Data['GraphRetryAfter'] = $details.retryAfter
@@ -284,6 +314,15 @@ function Get-Collection {
     [System.IO.File]::AppendAllText((Join-Path $root.FullName 'requests.jsonl'),
         ((ConvertTo-Json -InputObject $record -Compress -Depth 10) + [Environment]::NewLine),
         [System.Text.UTF8Encoding]::new($false))
+    if ($script:graphThrottleCircuitOpen) {
+        Save-Json -Path (Join-Path $root.FullName 'assignment-targets.json') -Value @($assignmentTargets.ToArray())
+        Save-Json -Path (Join-Path $root.FullName 'membership-warnings.json') -Value @($membershipWarnings.ToArray())
+        Save-CoverageManifest -RunStatus 'incomplete'
+        Write-Warning 'Microsoft Graph throttling persisted across three consecutive requests. Stopping collection to prevent further retries; partial evidence and the request journal have been preserved.'
+        $stop = [System.InvalidOperationException]::new('Configuration collection stopped after sustained Microsoft Graph throttling.')
+        $stop.Data['GraphThrottleCircuitOpen'] = $true
+        throw $stop
+    }
     if ($coverage.Count % 25 -eq 0) { Save-CoverageManifest -RunStatus 'in-progress' }
     return ,@($items.ToArray())
 }
@@ -368,6 +407,7 @@ $families = @(
     @{ name='conditionalAccessPolicies'; path='identity/conditionalAccess/policies'; children=@() }
 )
 
+try {
 foreach ($family in $families) {
     Write-Host "Collecting $($family.name)" -ForegroundColor Green -InformationAction Continue
     $base = "https://graph.microsoft.com/beta/$($family.path)"
@@ -514,6 +554,9 @@ foreach ($device in $managedDevices) {
             }
         }
     }
+}
+} catch {
+    if (-not ($_.Exception.Data -and $_.Exception.Data.Contains('GraphThrottleCircuitOpen'))) { throw }
 }
 
 $incomplete = @($coverage | Where-Object { $_.status -ne 'complete' }).Count

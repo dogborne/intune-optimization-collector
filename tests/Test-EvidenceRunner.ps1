@@ -1,14 +1,14 @@
 #Requires -Version 5.1
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateSet('local','bootstrap','partial','upload','wrong-tenant','wrong-client','missing-scope','missing-script-scope')][string]$Scenario = 'local'
+    [ValidateSet('local','bootstrap','partial','throttle','upload','wrong-tenant','wrong-client','missing-scope','missing-script-scope')][string]$Scenario = 'local'
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
 $repository = Split-Path -Parent $PSScriptRoot
 $fixture = @{
     Scenario=$Scenario; Tenant='11111111-1111-1111-1111-111111111111'; ClientId='22222222-2222-2222-2222-222222222222'
-    Connected=$false; Connects=0; Disconnects=0; Downloads=0; Uploads=0; Gets=0
+    Connected=$false; Connects=0; Disconnects=0; Downloads=0; Uploads=0; Gets=0; ReportExports=0
     Revision=('a'*40); Repository=$repository
 }
 if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-script-scope')) { $fixture.Connected=$true }
@@ -53,11 +53,17 @@ function Invoke-MgGraphRequest {
     param($Method,$Uri,$OutputType,$Body,$ContentType,$StatusCodeVariable,$ResponseHeadersVariable,[switch]$SkipHttpErrorCheck)
     if ($OutputType -ne 'PSObject') { throw 'Unexpected Graph output format' }
     if ($Method -eq 'POST') {
+        $fixture.ReportExports++
         if ($Uri -ne 'https://graph.microsoft.com/beta/deviceManagement/reports/exportJobs' -or $ContentType -ne 'application/json' -or -not ($Body | ConvertFrom-Json).reportName) { throw 'Unexpected Graph write' }
         return [pscustomobject]@{id='test';status='completed';url='https://mock.blob.core.windows.net/report/test.zip?sig=SYNTHETIC'}
     }
     if ($Method -ne 'GET') { throw 'Unexpected method' }
     $fixture.Gets++
+    if ($fixture.Scenario -eq 'throttle') {
+        $exception = [System.InvalidOperationException]::new("Too many retries performed. More than 3 retries encountered. HTTP 429 Too Many Requests.")
+        $exception.Data['GraphRequestId'] = 'runner-throttle-exhausted'
+        throw $exception
+    }
     if ($StatusCodeVariable) { Set-Variable -Name $StatusCodeVariable -Value 200 -Scope 1 }
     if ($ResponseHeadersVariable) { Set-Variable -Name $ResponseHeadersVariable -Value @{} -Scope 1 }
     if ($fixture.Scenario -eq 'partial' -and $Uri -like '*/assignmentFilters') {
@@ -117,9 +123,22 @@ if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-scrip
     try {
         $entries=@($archive.Entries | ForEach-Object { $_.FullName.Replace('\','/') })
         if ('configuration/coverage.json' -notin $entries -or 'reports/coverage.json' -notin $entries) { throw 'Coverage manifests missing from archive' }
+        if ($Scenario -eq 'throttle') {
+            $configurationEntry = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq 'configuration/coverage.json' })[0]
+            $reportsEntry = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq 'reports/coverage.json' })[0]
+            $configurationReader = [IO.StreamReader]::new($configurationEntry.Open())
+            try { $configurationManifest = $configurationReader.ReadToEnd() | ConvertFrom-Json } finally { $configurationReader.Dispose() }
+            $reportsReader = [IO.StreamReader]::new($reportsEntry.Open())
+            try { $reportsManifest = $reportsReader.ReadToEnd() | ConvertFrom-Json } finally { $reportsReader.Dispose() }
+            if (-not $configurationManifest.throttleCircuitOpen -or $configurationManifest.runStatus -ne 'incomplete') { throw 'Throttled configuration evidence was not archived as incomplete.' }
+            if ($reportsManifest.runStatus -ne 'skipped' -or $reportsManifest.attemptedReports -ne 0 -or
+                $reportsManifest.skipReason -notmatch '429' -or $fixture.ReportExports -ne 0 -or $fixture.Gets -ne 3) {
+                throw 'Report exports were not skipped after the throttling circuit opened.'
+            }
+        }
     } finally { $archive.Dispose() }
-    if ($Scenario -eq 'partial' -and $code -ne 2) { throw 'Partial evidence did not propagate exit 2' }
-    if ($Scenario -ne 'partial' -and $code) { throw 'Successful runner returned failure' }
+    if ($Scenario -in @('partial','throttle') -and $code -ne 2) { throw 'Partial evidence did not propagate exit 2' }
+    if ($Scenario -notin @('partial','throttle') -and $code) { throw 'Successful runner returned failure' }
     if ($Scenario -eq 'bootstrap' -and $fixture.Downloads -ne 5) { throw 'Remote launcher did not pin all five downloads to one revision' }
     if ($Scenario -eq 'upload' -and $fixture.Uploads -ne 1) { throw 'Optional upload was not exercised' }
 }
