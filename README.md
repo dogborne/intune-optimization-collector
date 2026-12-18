@@ -1,12 +1,34 @@
 # Microsoft Intune & Conditional Access Optimization Collector
 
-A strictly **read-only (`HTTP GET` only)** PowerShell assessment collector for Microsoft Intune and Microsoft Entra ID (Conditional Access, Autopilot, App Protection / MAM, Endpoint Security, Compliance, Co-Management, and Kiosk/POS).
+PowerShell assessment collectors for Microsoft Intune and Microsoft Entra ID. The original `Start-IntuneAssessment.ps1` uses Graph GETs only. The expanded `Start-IntuneEvidence.ps1` also creates reporting export jobs and optionally uploads the evidence archive; neither runner changes tenant policy, assignments or devices.
 
 Built to run seamlessly on **locked-down customer Windows Admin Servers / Jump Hosts** (`Windows Server 2016 / 2019 / 2022 / 2025`) as well as Windows 10/11 workstations under **both Windows PowerShell 5.1 (`powershell.exe`) and PowerShell 7+ (`pwsh.exe`)**.
 
 ---
 
-## Security & Read-Only Guarantees (For Change / Security Review)
+## Expanded evidence collection: single command
+
+Run in Windows PowerShell 5.1 or later on the authorised collection host, replacing the runtime tenant GUID. No Git client or manual ZIP download is required:
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/dogborne/intune-optimization-collector/main/Start-IntuneEvidence.ps1'))) -TenantId '<tenant-guid>' -CustomerName 'Assessment'
+```
+
+The remote launcher downloads a file-backed copy of itself and its four dependencies from one resolved Git commit, installs only `Microsoft.Graph.Authentication` if missing, uses visible device-code sign-in, and creates a uniquely named evidence ZIP under `C:\IntuneAssessmentData`. Use a protected, non-synchronised output folder; its ACLs are the operator's responsibility. The launcher does not bypass execution policy or tenant authentication controls. Review/trust the repository before executing downloaded code. `-SkipModuleInstall` prevents installation, and `-UseConsentedScopes` avoids requesting new consent but does not confer any missing access.
+
+The expanded collection includes policy details/settings/assignments, include/exclude targets, filters, scope tags and RBAC scope references; direct/transitive referenced and nested group membership; selected directory inventories; individual device details, hardware, attestation and per-setting states; Endpoint Analytics collections; and report export attempts for all names in `IntuneReportNames.json`. There is no device sampling limit.
+
+Configuration collection is GET-only. The report exporter also POSTs solely to `deviceManagement/reports/exportJobs` to create report files. No policy/device action POST is made. Do not run this inside the original runner's GET-only proxy. Optional archive transfer makes an Azure Blob PUT to the explicitly supplied account/container.
+
+For private storage transfer, append `-Upload -StorageAccountName '<approved-account>' -ContainerName 'drop'` to the single command. **No SAS belongs in that command or this repository.** Only after collection finishes, the runner prints the archive filename/hash and prompts privately for a fresh HTTPS-only, blob-scoped, create/write-only SAS expiring within two hours. Arrange that credential through the authorised storage owner; this repository neither provisions storage nor changes its network rules. Upload refuses overwrite and supports archives up to 5,000 MiB.
+
+The default Graph read scopes are DeviceManagementConfiguration, DeviceManagementManagedDevices, DeviceManagementApps, DeviceManagementServiceConfig, DeviceManagementRBAC, Policy, Group, RoleManagement.Read.Directory, User, Device and Organization read permissions, plus `Member.Read.Hidden`; the exact scopes appear in `Start-IntuneEvidence.ps1`. Administrator consent and appropriate Intune/directory roles may be necessary. Existing contexts must match the requested tenant. Only connections created by this runner are disconnected.
+
+Each configuration/report directory has a `coverage.json` and a request journal. Exit code `2` preserves partial evidence when requests or membership visibility need review. Some reports require documented policy/device/app-specific filters; rerun those with `Export-IntuneEvidenceReports.ps1 -TenantId ... -ReportName ... -Filter ...` into a new output directory after approved sign-in.
+
+**This is not a guaranteed 100% portal export or a conflict verdict.** Reconcile RBAC/scope visibility, independent portal counts, limited-information members, report failures, licensing/retention and portal-only evidence. Successful empty responses do not prove absence. Filters, assignment precedence and effective targeting are not evaluated. Raw output is sensitive and can include policy/script content; recovery passwords, decrypted secrets, binaries, endpoint event logs and crash dumps are not collected. Beta APIs can change and collection is not a transactional snapshot.
+
+## Original assessment runner: security and read-only behaviour
 
 1. **Enforced `HTTP GET`-Only Guard:** `Start-IntuneAssessment.ps1` wraps `Invoke-MgGraphRequest` in an in-memory proxy that **blocks any HTTP verb other than `GET`** before a request can leave the machine. Nothing in the tenant is created, modified, or deleted.
 2. **Minimal Dependency Footprint:** Uses **only** `Microsoft.Graph.Authentication` (`Invoke-MgGraphRequest` REST calls)—no multi-gigabyte Graph sub-modules or elevation/local administrator rights required (`-Scope CurrentUser`).

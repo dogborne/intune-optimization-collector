@@ -1,0 +1,110 @@
+#Requires -Version 5.1
+param(
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [ValidateSet('local','bootstrap','partial','upload','wrong-tenant')][string]$Scenario = 'local'
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
+$repository = Split-Path -Parent $PSScriptRoot
+$fixture = @{
+    Scenario=$Scenario; Tenant='11111111-1111-1111-1111-111111111111'
+    Connected=$false; Connects=0; Disconnects=0; Downloads=0; Uploads=0; Gets=0
+    Revision=('a'*40); Repository=$repository
+}
+if ($Scenario -eq 'wrong-tenant') { $fixture.Connected=$true }
+function Get-Module {
+    param([string]$Name,[switch]$ListAvailable)
+    if ($Name -ne 'Microsoft.Graph.Authentication' -or -not $ListAvailable) { throw 'Unexpected module lookup' }
+    [pscustomobject]@{Name=$Name}
+}
+function Import-Module {
+    [CmdletBinding()]
+    param([string]$Name)
+    if ($Name -ne 'Microsoft.Graph.Authentication') { throw 'Unexpected import' }
+}
+function Get-MgContext {
+    if ($fixture.Connected) { [pscustomobject]@{TenantId=$fixture.Tenant;Account='test@example.invalid';Scopes=@('mock')} }
+}
+function Connect-MgGraph {
+    param($TenantId,$ContextScope,$UseDeviceAuthentication,$NoWelcome,$Scopes)
+    if ($TenantId -ne $fixture.Tenant -or $ContextScope -ne 'Process' -or -not $UseDeviceAuthentication -or -not $NoWelcome -or 'Member.Read.Hidden' -notin $Scopes) { throw 'Unexpected authentication parameters' }
+    $fixture.Connected=$true
+    $fixture.Connects++
+}
+function Disconnect-MgGraph {
+    [CmdletBinding()]
+    param()
+    $fixture.Connected=$false
+    $fixture.Disconnects++
+}
+function Invoke-MgGraphRequest {
+    [CmdletBinding()]
+    param($Method,$Uri,$OutputType,$Body,$ContentType)
+    if ($OutputType -ne 'PSObject') { throw 'Unexpected Graph output format' }
+    if ($Method -eq 'POST') {
+        if ($Uri -ne 'https://graph.microsoft.com/beta/deviceManagement/reports/exportJobs' -or $ContentType -ne 'application/json' -or -not ($Body | ConvertFrom-Json).reportName) { throw 'Unexpected Graph write' }
+        return [pscustomobject]@{id='test';status='completed';url='https://mock.blob.core.windows.net/report/test.zip?sig=SYNTHETIC'}
+    }
+    if ($Method -ne 'GET') { throw 'Unexpected method' }
+    $fixture.Gets++
+    if ($fixture.Scenario -eq 'partial' -and $Uri -like '*/assignmentFilters') { throw 'Simulated access denied' }
+    [pscustomobject]@{value=@()}
+}
+function Invoke-WebRequest {
+    [CmdletBinding()]
+    param($Uri,$OutFile,[switch]$UseBasicParsing)
+    if (-not $UseBasicParsing) { throw 'Expected basic parsing for Windows PowerShell' }
+    if ($Uri -like "https://raw.githubusercontent.com/dogborne/intune-optimization-collector/$($fixture.Revision)/*") {
+        $fixture.Downloads++
+        Copy-Item -LiteralPath (Join-Path $fixture.Repository ([Uri]$Uri).Segments[-1]) -Destination $OutFile
+    } elseif ($Uri -like 'https://mock.blob.core.windows.net/*') {
+        $archive=[IO.Compression.ZipFile]::Open($OutFile,[IO.Compression.ZipArchiveMode]::Create)
+        try {
+            $writer=[IO.StreamWriter]::new($archive.CreateEntry('report.csv').Open())
+            try { $writer.WriteLine('Synthetic report') } finally { $writer.Dispose() }
+        } finally { $archive.Dispose() }
+    } else { throw 'Unexpected network download' }
+}
+function Invoke-RestMethod {
+    [CmdletBinding()]
+    param($Uri,$Method,$Headers,$InFile,$ContentType)
+    if ($Uri -eq 'https://api.github.com/repos/dogborne/intune-optimization-collector/commits/main') { return [pscustomobject]@{sha=$fixture.Revision} }
+    if ($Method -ne 'Put' -or ([Uri]$Uri).Host -ne 'mockstorage123.blob.core.windows.net' -or $Headers['If-None-Match'] -ne '*' -or -not (Test-Path -LiteralPath $InFile) -or $ContentType -ne 'application/octet-stream') { throw 'Unexpected upload' }
+    $fixture.Uploads++
+}
+function Read-Host {
+    param([string]$Prompt,[switch]$AsSecureString)
+    if (-not $Prompt -or -not $AsSecureString) { throw 'Expected hidden upload prompt' }
+    $expiry=[Uri]::EscapeDataString([DateTimeOffset]::UtcNow.AddMinutes(10).ToString('o'))
+    ConvertTo-SecureString "https://mockstorage123.blob.core.windows.net/drop/test.zip?sr=b&spr=https&sp=cw&se=$expiry&sig=SYNTHETIC" -AsPlainText -Force
+}
+$arguments=@{TenantId=$fixture.Tenant;CustomerName='Test';OutputRoot=$OutputDirectory}
+if ($Scenario -eq 'upload') { $arguments.Upload=$true; $arguments.StorageAccountName='mockstorage123' }
+if ($Scenario -eq 'wrong-tenant') { $arguments.TenantId='22222222-2222-2222-2222-222222222222' }
+$failure=$null
+try {
+    if ($Scenario -eq 'bootstrap') {
+        & ([scriptblock]::Create((Get-Content -LiteralPath (Join-Path $repository 'Start-IntuneEvidence.ps1') -Raw))) @arguments
+    } else {
+        & (Join-Path $repository 'Start-IntuneEvidence.ps1') @arguments
+    }
+} catch { $failure=$_.Exception.Message }
+$code=$LASTEXITCODE
+if ($Scenario -eq 'wrong-tenant') {
+    if (-not $failure -or $fixture.Gets -or (Test-Path -LiteralPath $OutputDirectory)) { throw 'Wrong tenant was not blocked before collection' }
+} else {
+    if ($failure) { throw $failure }
+    if ($fixture.Connects -ne 1 -or $fixture.Disconnects -ne 1 -or $fixture.Gets -lt 1) { throw 'Authentication lifecycle or collection was not exercised' }
+    $archives=@(Get-ChildItem -LiteralPath $OutputDirectory -Filter '*.zip')
+    if ($archives.Count -ne 1) { throw 'Expected one output archive' }
+    $archive=[IO.Compression.ZipFile]::OpenRead($archives[0].FullName)
+    try {
+        $entries=@($archive.Entries | ForEach-Object { $_.FullName.Replace('\','/') })
+        if ('configuration/coverage.json' -notin $entries -or 'reports/coverage.json' -notin $entries) { throw 'Coverage manifests missing from archive' }
+    } finally { $archive.Dispose() }
+    if ($Scenario -eq 'partial' -and $code -ne 2) { throw 'Partial evidence did not propagate exit 2' }
+    if ($Scenario -ne 'partial' -and $code) { throw 'Successful runner returned failure' }
+    if ($Scenario -eq 'bootstrap' -and $fixture.Downloads -ne 5) { throw 'Remote launcher did not pin all five downloads to one revision' }
+    if ($Scenario -eq 'upload' -and $fixture.Uploads -ne 1) { throw 'Optional upload was not exercised' }
+}
+Write-Output "PASS $Scenario"
