@@ -82,6 +82,7 @@
 .NOTES
     Required Microsoft Graph permissions (all read-only):
       DeviceManagementConfiguration.Read.All
+      DeviceManagementScripts.Read.All
       DeviceManagementServiceConfig.Read.All
       DeviceManagementApps.Read.All
       DeviceManagementManagedDevices.Read.All
@@ -188,6 +189,7 @@ Set-StrictMode -Off
 #region Constants
 $script:RequiredScopes = @(
     'DeviceManagementConfiguration.Read.All'
+    'DeviceManagementScripts.Read.All'
     'DeviceManagementServiceConfig.Read.All'
     'DeviceManagementApps.Read.All'
     'DeviceManagementManagedDevices.Read.All'
@@ -255,6 +257,7 @@ $script:PermissionMap = @(
     @{ Pattern = '/deviceManagement/(deviceEnrollmentConfigurations|windowsAutopilot|depOnboardingSettings|applePushNotificationCertificate|androidManagedStoreAccountEnterpriseSettings|remoteAssistanceSettings)'; Scope = 'DeviceManagementServiceConfig.Read.All' }
     @{ Pattern = '/deviceManagement/(roleAssignments|operationApprovalPolicies)'; Scope = 'DeviceManagementRBAC.Read.All' }
     @{ Pattern = '/deviceAppManagement/'; Scope = 'DeviceManagementApps.Read.All' }
+    @{ Pattern = '/deviceManagement/(deviceManagementScripts|deviceHealthScripts|deviceShellScripts|deviceCustomAttributeShellScripts|deviceComplianceScripts)'; Scope = 'DeviceManagementScripts.Read.All' }
     @{ Pattern = '/deviceManagement'; Scope = 'DeviceManagementConfiguration.Read.All' }
 )
 

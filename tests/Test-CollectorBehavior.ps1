@@ -1,0 +1,176 @@
+#Requires -Version 5.1
+$ErrorActionPreference = 'Stop'
+
+$repository = Split-Path -Parent $PSScriptRoot
+$collector = Join-Path $repository 'Collect-IntuneEvidence.ps1'
+$workRoot = Join-Path $env:TEMP ('intune-collector-contract-' + [Guid]::NewGuid().ToString('N'))
+$outputDirectory = Join-Path $workRoot 'evidence'
+$driverPath = Join-Path $workRoot 'Invoke-Collector.ps1'
+$groupId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+$roleScopeId = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+$resourceScopeId = 'cccccccc-cccc-cccc-cccc-cccccccccccc'
+$userId = 'dddddddd-dddd-dddd-dddd-dddddddddddd'
+$tenantId = '11111111-1111-1111-1111-111111111111'
+$uriJournalPath = Join-Path $workRoot 'mock-requests.txt'
+$sleepJournalPath = Join-Path $workRoot 'mock-sleeps.txt'
+
+$driver = @'
+$ErrorActionPreference = 'Stop'
+
+function Get-MgContext {
+    [pscustomobject]@{
+        TenantId = '__TENANT__'
+        Account = 'collector-test@example.invalid'
+        Scopes = @('DeviceManagementScripts.Read.All')
+    }
+}
+
+function Start-Sleep {
+    param([int]$Seconds)
+    [System.IO.File]::AppendAllText('__SLEEPS__', "$Seconds$([Environment]::NewLine)")
+}
+
+function Invoke-MgGraphRequest {
+    [CmdletBinding()]
+    param(
+        $Method, $Uri, $OutputType, $StatusCodeVariable, $ResponseHeadersVariable,
+        [switch]$SkipHttpErrorCheck
+    )
+    if ($Method -ne 'GET' -or $OutputType -ne 'PSObject' -or -not $SkipHttpErrorCheck) {
+        throw 'Unexpected Graph request options.'
+    }
+    [System.IO.File]::AppendAllText('__URIS__', "$Uri$([Environment]::NewLine)")
+    $status = 200
+    $headers = @{ 'request-id' = 'request-200' }
+    $response = [pscustomobject]@{ value = @() }
+
+    if ($Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/configurationPolicies') {
+        $response = [pscustomobject]@{ value = @([pscustomobject]@{ id = 'policyA'; displayName = 'Test policy' }) }
+    } elseif ($Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/configurationPolicies/policyA') {
+        $response = [pscustomobject]@{ id = 'policyA'; displayName = 'Test policy'; roleScopeTagIds = @() }
+    } elseif ($Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/configurationPolicies/policyA/assignments') {
+        $response = [pscustomobject]@{
+            value = @(
+                [pscustomobject]@{
+                    id = 'group-assignment'
+                    target = [pscustomobject]@{
+                        '@odata.type' = '#microsoft.graph.groupAssignmentTarget'
+                        groupId = '__GROUP__'
+                    }
+                },
+                [pscustomobject]@{
+                    id = 'user-assignment'
+                    target = [pscustomobject]@{
+                        '@odata.type' = '#microsoft.graph.userAssignmentTarget'
+                        entraObjectId = '__USER__'
+                    }
+                }
+            )
+        }
+    } elseif ($Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/roleDefinitions') {
+        $response = [pscustomobject]@{ value = @([pscustomobject]@{ id = 'roleA'; displayName = 'Test role' }) }
+    } elseif ($Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/roleDefinitions/roleA') {
+        $response = [pscustomobject]@{ id = 'roleA'; displayName = 'Test role' }
+    } elseif ($Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/roleDefinitions/roleA/roleAssignments') {
+        $response = [pscustomobject]@{
+            value = @([pscustomobject]@{
+                id = 'role-assignment'
+                scopeMembers = @('__ROLE_SCOPE__')
+                resourceScopes = @('__RESOURCE_SCOPE__')
+            })
+        }
+    } elseif ($Uri -eq 'https://graph.microsoft.com/beta/deviceAppManagement/mobileApps') {
+        $response = [pscustomobject]@{
+            '@odata.count' = 0
+            value = @([pscustomobject]@{ id = 'appA'; displayName = 'Test app' })
+        }
+    } elseif ($Uri -eq 'https://graph.microsoft.com/beta/deviceAppManagement/mobileApps/appA') {
+        $response = [pscustomobject]@{ id = 'appA'; displayName = 'Test app' }
+    } elseif ($Uri -eq 'https://graph.microsoft.com/beta/deviceAppManagement/mobileApps/appA/assignments') {
+        $response = [pscustomobject]@{ value = @() }
+    } elseif ($Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/assignmentFilters') {
+        $filterRequests = @(Get-Content -LiteralPath '__URIS__' | Where-Object { $_ -eq 'https://graph.microsoft.com/beta/deviceManagement/assignmentFilters' })
+        if ($filterRequests.Count -eq 1) {
+            $status = 429
+            $headers['Retry-After'] = '7'
+            $headers['request-id'] = 'request-throttled'
+            $response = [pscustomobject]@{ error = [pscustomobject]@{ code = 'TooManyRequests'; message = 'Synthetic throttling' } }
+        }
+    } elseif ($Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/deviceManagementScripts') {
+        $status = 403
+        $headers['request-id'] = 'request-forbidden'
+        $response = [pscustomobject]@{ error = [pscustomobject]@{ code = 'Forbidden'; message = 'Synthetic missing permission' } }
+    } elseif ($Uri -eq 'https://graph.microsoft.com/v1.0/groups/__RESOURCE_SCOPE__') {
+        $status = 404
+        $headers['request-id'] = 'request-not-found'
+        $response = [pscustomobject]@{ error = [pscustomobject]@{ code = 'Request_ResourceNotFound'; message = 'Synthetic deleted group' } }
+    } elseif ($Uri -match '^https://graph\.microsoft\.com/v1\.0/groups/([^/?]+)$') {
+        $response = [pscustomobject]@{ id = $Matches[1]; displayName = 'Test group' }
+    }
+
+    Set-Variable -Name $StatusCodeVariable -Value $status -Scope 1
+    Set-Variable -Name $ResponseHeadersVariable -Value $headers -Scope 1
+    return $response
+}
+
+& '__COLLECTOR__' -TenantId '__TENANT__' -OutputDirectory '__OUTPUT__'
+'@
+$driver = $driver.Replace('__TENANT__', $tenantId).
+    Replace('__GROUP__', $groupId).
+    Replace('__ROLE_SCOPE__', $roleScopeId).
+    Replace('__RESOURCE_SCOPE__', $resourceScopeId).
+    Replace('__USER__', $userId).
+    Replace('__URIS__', $uriJournalPath).
+    Replace('__SLEEPS__', $sleepJournalPath).
+    Replace('__COLLECTOR__', $collector).
+    Replace('__OUTPUT__', $outputDirectory)
+
+try {
+    $null = New-Item -ItemType Directory -Path $workRoot -ErrorAction Stop
+    [System.IO.File]::WriteAllText($driverPath, $driver, [System.Text.UTF8Encoding]::new($false))
+    $powershell = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    $result = @(& $powershell -NoProfile -File $driverPath 2>&1)
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -notin @(0,2)) { throw "Collector behavior test process failed with exit code $exitCode. Output: $($result -join [Environment]::NewLine)" }
+
+    $manifestPath = Join-Path $outputDirectory 'coverage.json'
+    if (-not (Test-Path -LiteralPath $manifestPath)) { throw 'Coverage checkpoint/final manifest was not written.' }
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $journal = @(Get-Content -LiteralPath (Join-Path $outputDirectory 'requests.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
+    if ($manifest.runStatus -ne 'incomplete') { throw 'Partial collection was not marked incomplete in the manifest.' }
+
+    $scriptRequest = @($manifest.requests | Where-Object { $_.name -eq 'deviceManagementScripts' })
+    if ($scriptRequest.Count -ne 1 -or $scriptRequest[0].httpStatusOnFailure -ne 403 -or
+        $scriptRequest[0].graphRequestId -ne 'request-forbidden' -or
+        $scriptRequest[0].error -notmatch 'Forbidden: Synthetic missing permission') {
+        throw 'HTTP 403 status, Graph error, or request ID was not recorded accurately.'
+    }
+    $missingGroup = @($manifest.requests | Where-Object { $_.name -eq "groups/$resourceScopeId/detail" })
+    if ($missingGroup.Count -ne 1 -or $missingGroup[0].httpStatusOnFailure -ne 404 -or
+        $missingGroup[0].graphRequestId -ne 'request-not-found') {
+        throw 'HTTP 404 for an unresolved group was not captured accurately.'
+    }
+    $mobileApps = @($manifest.requests | Where-Object { $_.name -eq 'mobileApps' })
+    if ($mobileApps.Count -ne 1 -or $mobileApps[0].status -ne 'complete' -or $null -ne $mobileApps[0].serverCount) {
+        throw 'An unsolicited @odata.count caused a false collection-count failure.'
+    }
+    $assignmentFilters = @($manifest.requests | Where-Object { $_.name -eq 'assignmentFilters' })
+    if ($assignmentFilters.Count -ne 1 -or $assignmentFilters[0].status -ne 'complete') {
+        throw 'A throttled request did not recover and complete.'
+    }
+    $requestedUris = @(Get-Content -LiteralPath $uriJournalPath)
+    $missingGroupUris = @($requestedUris | Where-Object { $_ -match [regex]::Escape($userId) })
+    if ($missingGroupUris.Count) { throw 'A user entraObjectId was incorrectly enumerated as a group.' }
+    if ($manifest.referencedGroupCount -ne 3 -or $manifest.enumeratedGroupCount -ne 3) {
+        throw 'Assignment and role-scope group IDs were not classified and enumerated as expected.'
+    }
+    $throttledRequests = @($requestedUris | Where-Object { $_ -eq 'https://graph.microsoft.com/beta/deviceManagement/assignmentFilters' })
+    $sleepSeconds = @(Get-Content -LiteralPath $sleepJournalPath | ForEach-Object { [int]$_ })
+    if ($throttledRequests.Count -ne 2 -or $sleepSeconds.Count -ne 1 -or $sleepSeconds[0] -ne 7) {
+        throw 'Retry-After was not honored for the retry.'
+    }
+    if ($journal.Count -ne $manifest.requests.Count) { throw 'The request journal and coverage manifest do not reconcile.' }
+    Write-Output 'PASS collector HTTP status, retry, count, group classification, 404, and journal'
+} finally {
+    if (Test-Path -LiteralPath $workRoot) { Remove-Item -LiteralPath $workRoot -Recurse -Force }
+}

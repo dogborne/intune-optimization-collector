@@ -170,6 +170,7 @@ try {
     # 4. Sign in BEFORE starting transcript or pipeline redirection so PS 5.1 prints the DeviceCode prompt immediately
     $requiredScopes = @(
         'DeviceManagementConfiguration.Read.All',
+        'DeviceManagementScripts.Read.All',
         'DeviceManagementServiceConfig.Read.All',
         'DeviceManagementApps.Read.All',
         'DeviceManagementManagedDevices.Read.All',

@@ -6,7 +6,7 @@
 
 .DESCRIPTION
     This script is READ-ONLY. Every Microsoft Graph call uses Invoke-MgGraphRequest with -Method GET.
-    It changes nothing in a tenant and works with the 18 delegated read-only scopes of the Intune Optimization check script.
+    It changes nothing in a tenant and works with the 19 delegated read-only scopes of the Intune Optimization check script.
 
     Areas:
       Configuration  Settings catalog, endpoint security, templates, administrative templates, compliance, Windows update profiles,
@@ -79,6 +79,7 @@ Set-StrictMode -Off
 #region Constants and state
 $script:RequiredScopes = @(
     'DeviceManagementConfiguration.Read.All'
+    'DeviceManagementScripts.Read.All'
     'DeviceManagementServiceConfig.Read.All'
     'DeviceManagementApps.Read.All'
     'DeviceManagementManagedDevices.Read.All'

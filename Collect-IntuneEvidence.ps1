@@ -19,6 +19,9 @@ $coverage = [System.Collections.Generic.List[object]]::new()
 $referencedGroups = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $assignmentTargets = [System.Collections.Generic.List[object]]::new()
 $membershipWarnings = [System.Collections.Generic.List[object]]::new()
+$enumeratedGroups = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$started = [DateTime]::UtcNow.ToString('o')
+$manifestPath = Join-Path $root.FullName 'coverage.json'
 
 function Save-Json {
     param([string]$Path, $Value)
@@ -30,34 +33,182 @@ function Save-Json {
     [System.IO.File]::WriteAllText($Path, $json, [System.Text.UTF8Encoding]::new($false))
 }
 
+function Get-HeaderValue {
+    param([object]$Headers, [string]$Name)
+    if ($null -eq $Headers) { return $null }
+    if ($Headers -is [System.Collections.IDictionary]) {
+        foreach ($key in $Headers.Keys) {
+            if ([string]$key -ieq $Name) { return [string](@($Headers[$key])[0]) }
+        }
+    }
+    if ($Headers.PSObject.Methods['TryGetValues']) {
+        $values = $null
+        if ($Headers.TryGetValues($Name, [ref]$values)) { return [string](@($values)[0]) }
+    }
+    $property = $Headers.PSObject.Properties[$Name]
+    if ($property) { return [string]$property.Value }
+    return $null
+}
+
+function Get-GraphErrorDetails {
+    param(
+        [System.Management.Automation.ErrorRecord]$ErrorRecord,
+        [object]$Response,
+        [object]$Headers,
+        [int]$StatusCode = 0
+    )
+    $code = $StatusCode
+    $retryAfter = Get-HeaderValue -Headers $Headers -Name 'Retry-After'
+    $requestId = Get-HeaderValue -Headers $Headers -Name 'request-id'
+    $exception = if ($ErrorRecord) { $ErrorRecord.Exception } else { $null }
+    for ($depth = 0; $exception -and $depth -lt 8; $depth++) {
+        if ($exception.Data -and $exception.Data.Contains('GraphHttpStatus')) {
+            $parsedCode = 0
+            if ([int]::TryParse([string]$exception.Data['GraphHttpStatus'], [ref]$parsedCode)) { $code = $parsedCode }
+        }
+        if (-not $retryAfter -and $exception.Data -and $exception.Data.Contains('GraphRetryAfter')) {
+            $retryAfter = [string]$exception.Data['GraphRetryAfter']
+        }
+        if (-not $requestId -and $exception.Data -and $exception.Data.Contains('GraphRequestId')) {
+            $requestId = [string]$exception.Data['GraphRequestId']
+        }
+        foreach ($propertyName in @('ResponseStatusCode','StatusCode')) {
+            $property = $exception.PSObject.Properties[$propertyName]
+            if ($property -and $code -eq 0) {
+                $parsedCode = 0
+                if ([int]::TryParse([string]$property.Value, [ref]$parsedCode)) { $code = $parsedCode }
+                elseif ($property.Value -is [Enum]) { $code = [int]$property.Value }
+            }
+        }
+        $responseProperty = $exception.PSObject.Properties['Response']
+        if ($responseProperty -and $responseProperty.Value) {
+            $statusProperty = $responseProperty.Value.PSObject.Properties['StatusCode']
+            if ($statusProperty -and $code -eq 0) {
+                $parsedCode = 0
+                if ([int]::TryParse([string]$statusProperty.Value, [ref]$parsedCode)) { $code = $parsedCode }
+                elseif ($statusProperty.Value -is [Enum]) { $code = [int]$statusProperty.Value }
+            }
+            if (-not $retryAfter) { $retryAfter = Get-HeaderValue -Headers $responseProperty.Value.Headers -Name 'Retry-After' }
+            if (-not $requestId) { $requestId = Get-HeaderValue -Headers $responseProperty.Value.Headers -Name 'request-id' }
+        }
+        $exception = $exception.InnerException
+    }
+    $graphError = $null
+    if ($Response -is [System.Collections.IDictionary]) { $graphError = $Response['error'] }
+    elseif ($Response -and $Response.PSObject.Properties['error']) { $graphError = $Response.error }
+    $graphCode = $null
+    $graphMessage = $null
+    if ($graphError -is [System.Collections.IDictionary]) {
+        $graphCode = [string]$graphError['code']
+        $graphMessage = [string]$graphError['message']
+    } elseif ($graphError) {
+        if ($graphError.PSObject.Properties['code']) { $graphCode = [string]$graphError.code }
+        if ($graphError.PSObject.Properties['message']) { $graphMessage = [string]$graphError.message }
+    }
+    [pscustomobject]@{
+        statusCode = $code
+        retryAfter = $retryAfter
+        requestId = $requestId
+        graphCode = $graphCode
+        graphMessage = $graphMessage
+    }
+}
+
+function Save-CoverageManifest {
+    param([ValidateSet('in-progress','complete','incomplete','failed')][string]$RunStatus)
+    $incompleteRequests = @($coverage | Where-Object { $_.status -ne 'complete' }).Count
+    Save-Json -Path $manifestPath -Value ([ordered]@{
+        tenantId = $TenantId
+        startedUtc = $started
+        completedUtc = if ($RunStatus -eq 'in-progress') { $null } else { [DateTime]::UtcNow.ToString('o') }
+        runStatus = $RunStatus
+        authenticatedAccount = $context.Account
+        grantedScopes = @($context.Scopes)
+        apiStatus = if ($incompleteRequests -or $membershipWarnings.Count) { 'incomplete' } else { 'listed-requests-completed' }
+        incompleteRequests = $incompleteRequests
+        membershipWarnings = $membershipWarnings.Count
+        referencedGroupCount = $referencedGroups.Count
+        enumeratedGroupCount = $enumeratedGroups.Count
+        limitations = @(
+            'Completion covers only requests listed in this manifest, not all Intune portal data.',
+            '200 responses can omit fields or objects because of permissions, scope tags, reporting availability or Graph behavior.',
+            'Collected assignment targets, RBAC group scopes and nested groups are enumerated. Unknown reference shapes require review.',
+            'Filter evaluation, assignment precedence, effective targeting and conflict analysis are not performed.',
+            'Graph collections are not a transactional snapshot and beta APIs may change.',
+            'Run the separate report exporter for supported exportJobs reports. No script guarantees every Intune portal feature has an accessible Graph representation.',
+            'Recovery passwords, decrypted policy secrets, app binaries, endpoint event logs and crash dumps are not retrieved.',
+            'Empty groups, missing membership details and hidden membership must be reconciled with directory permissions and the customer.'
+        )
+        requests = @($coverage.ToArray())
+    })
+}
+
 function Invoke-GraphRead {
     param([string]$Uri)
+    $maxRetries = 3
     for ($attempt = 0; ; $attempt++) {
+        $statusCode = 0
+        $responseHeaders = $null
+        $response = $null
         try {
-            return Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType PSObject -ErrorAction Stop
+            $response = Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType PSObject `
+                -StatusCodeVariable 'responseStatusCode' -ResponseHeadersVariable 'responseHeaders' `
+                -SkipHttpErrorCheck -ErrorAction Stop
+            if ($responseStatusCode -is [Enum]) { $statusCode = [int]$responseStatusCode }
+            else { [void][int]::TryParse([string]$responseStatusCode, [ref]$statusCode) }
+            if ($statusCode -ge 200 -and $statusCode -lt 300) {
+                return $response
+            }
+            $details = Get-GraphErrorDetails -Response $response -Headers $responseHeaders -StatusCode $statusCode
+            $message = if ($details.graphMessage) { $details.graphMessage } else { 'The HTTP response was not successful.' }
+            if ($details.graphCode) { $message = "$($details.graphCode): $message" }
+            $failure = [System.InvalidOperationException]::new("Microsoft Graph HTTP $($details.statusCode): $message")
+            $failure.Data['GraphHttpStatus'] = $details.statusCode
+            if ($details.retryAfter) { $failure.Data['GraphRetryAfter'] = $details.retryAfter }
+            if ($details.requestId) { $failure.Data['GraphRequestId'] = $details.requestId }
+            throw $failure
         } catch {
-            $code = 0
-            if ($_.Exception.ResponseStatusCode) { $code = [int]$_.Exception.ResponseStatusCode }
-            elseif ($_.Exception.Response -and $_.Exception.Response.StatusCode) { $code = [int]$_.Exception.Response.StatusCode }
-            if ($code -notin @(429,500,502,503,504) -or $attempt -ge 5) { throw }
-            $delay = [int][Math]::Min(60, [Math]::Pow(2, $attempt + 1))
-            $responseHeaders = $_.Exception.Response.Headers
-            if ($responseHeaders) {
-                $retryAfter = ''
-                if ($responseHeaders.PSObject.Methods['TryGetValues']) {
-                    $values = $null
-                    if ($responseHeaders.TryGetValues('Retry-After', [ref]$values)) { $retryAfter = [string](@($values)[0]) }
-                } else {
-                    $retryAfter = [string]$responseHeaders['Retry-After']
+            $errorRecord = $_
+            $details = Get-GraphErrorDetails -ErrorRecord $errorRecord -Response $response -Headers $responseHeaders -StatusCode $statusCode
+            $retryable = $details.statusCode -in @(408,429,500,502,503,504)
+            $exception = $errorRecord.Exception
+            for ($depth = 0; $exception -and $depth -lt 8; $depth++) {
+                if ($exception -is [System.TimeoutException] -or
+                    $exception -is [System.Threading.Tasks.TaskCanceledException] -or
+                    $exception.GetType().FullName -eq 'System.Net.Http.HttpRequestException') {
+                    $retryable = $true
+                    break
                 }
-                $seconds = 0
+                $exception = $exception.InnerException
+            }
+            if (-not $retryable -or $attempt -ge $maxRetries) { throw }
+            $delay = [int][Math]::Min(60, [Math]::Pow(2, $attempt + 1))
+            if ($details.retryAfter) {
+                $retrySeconds = 0
                 $retryDate = [DateTimeOffset]::MinValue
-                if ([int]::TryParse($retryAfter, [ref]$seconds) -and $seconds -gt 0) { $delay = $seconds }
-                elseif ([DateTimeOffset]::TryParse($retryAfter, [ref]$retryDate)) {
-                    $delay = [int][Math]::Max(1, [Math]::Ceiling(($retryDate - [DateTimeOffset]::UtcNow).TotalSeconds))
+                if ([int]::TryParse($details.retryAfter, [ref]$retrySeconds)) {
+                    if ($retrySeconds -gt 120) {
+                        $failure = [System.InvalidOperationException]::new("Microsoft Graph requested a Retry-After of $retrySeconds seconds; automatic waits are limited to 120 seconds. Retry this collection later.")
+                        $failure.Data['GraphHttpStatus'] = $details.statusCode
+                        $failure.Data['GraphRetryAfter'] = $details.retryAfter
+                        if ($details.requestId) { $failure.Data['GraphRequestId'] = $details.requestId }
+                        throw $failure
+                    }
+                    if ($retrySeconds -gt 0) { $delay = $retrySeconds }
+                } elseif ([DateTimeOffset]::TryParse($details.retryAfter, [ref]$retryDate)) {
+                    $retrySeconds = [int][Math]::Ceiling(($retryDate - [DateTimeOffset]::UtcNow).TotalSeconds)
+                    if ($retrySeconds -gt 120) {
+                        $failure = [System.InvalidOperationException]::new("Microsoft Graph requested a Retry-After of $retrySeconds seconds; automatic waits are limited to 120 seconds. Retry this collection later.")
+                        $failure.Data['GraphHttpStatus'] = $details.statusCode
+                        $failure.Data['GraphRetryAfter'] = $details.retryAfter
+                        if ($details.requestId) { $failure.Data['GraphRequestId'] = $details.requestId }
+                        throw $failure
+                    }
+                    if ($retrySeconds -gt 0) { $delay = $retrySeconds }
                 }
             }
-            Write-Warning "Graph HTTP $code; retrying the same GET in $delay seconds (retry $($attempt + 1)/5)."
+            $statusText = if ($details.statusCode) { "HTTP $($details.statusCode)" } else { 'transient transport error' }
+            Write-Warning "Graph $statusText; retrying the same GET in $delay seconds (retry $($attempt + 1)/$maxRetries)."
             Start-Sleep -Seconds $delay
         }
     }
@@ -71,7 +222,9 @@ function Get-Collection {
     $pages = 0
     $failure = $null
     $code = $null
+    $requestId = $null
     $expectedCount = $null
+    $countRequested = $Uri -match '(?i)(?:\?|&)(?:%24|\$)count=true(?:&|$)'
     $requestStarted = [DateTime]::UtcNow.ToString('o')
     try {
         while ($next) {
@@ -88,7 +241,7 @@ function Get-Collection {
                 foreach ($item in @($response.value)) {
                     if ($null -ne $item) { $items.Add($item) }
                 }
-                if ($pages -eq 0 -and $response.PSObject.Properties['@odata.count']) {
+                if ($pages -eq 0 -and $countRequested -and $response.PSObject.Properties['@odata.count']) {
                     $expectedCount = $response.'@odata.count'
                 }
                 $nextProperty = $response.PSObject.Properties['@odata.nextLink']
@@ -102,8 +255,9 @@ function Get-Collection {
         }
     } catch {
         $failure = $_.Exception.Message
-        if ($_.Exception.ResponseStatusCode) { $code = [int]$_.Exception.ResponseStatusCode }
-        elseif ($_.Exception.Response -and $_.Exception.Response.StatusCode) { $code = [int]$_.Exception.Response.StatusCode }
+        $details = Get-GraphErrorDetails -ErrorRecord $_
+        if ($details.statusCode) { $code = $details.statusCode }
+        $requestId = $details.requestId
         Write-Warning ("Collection failed for {0}: {1}" -f $Name, $failure)
     }
     if (-not $failure -and $null -ne $expectedCount -and $items.Count -ne $expectedCount) {
@@ -121,6 +275,7 @@ function Get-Collection {
         count = $items.Count
         serverCount = $expectedCount
         httpStatusOnFailure = $code
+        graphRequestId = $requestId
         startedUtc = $requestStarted
         completedUtc = [DateTime]::UtcNow.ToString('o')
         error = $failure
@@ -129,6 +284,7 @@ function Get-Collection {
     [System.IO.File]::AppendAllText((Join-Path $root.FullName 'requests.jsonl'),
         ((ConvertTo-Json -InputObject $record -Compress -Depth 10) + [Environment]::NewLine),
         [System.Text.UTF8Encoding]::new($false))
+    if ($coverage.Count % 25 -eq 0) { Save-CoverageManifest -RunStatus 'in-progress' }
     return ,@($items.ToArray())
 }
 
@@ -142,13 +298,16 @@ function Add-CoverageFailure {
     [System.IO.File]::AppendAllText((Join-Path $root.FullName 'requests.jsonl'),
         ((ConvertTo-Json $record -Compress -Depth 10) + [Environment]::NewLine),
         [System.Text.UTF8Encoding]::new($false))
+    if ($coverage.Count % 25 -eq 0) { Save-CoverageManifest -RunStatus 'in-progress' }
 }
 
 function Add-AssignmentGroup {
     param([object[]]$Assignments, [string]$PolicyPath, [string]$PolicyName, [object[]]$ScopeTags)
     foreach ($assignment in $Assignments) {
         $target = $assignment.target
-        $id = if ($target.groupId) { [string]$target.groupId } elseif ($target.entraObjectId) { [string]$target.entraObjectId } else { '' }
+        $targetType = [string]$target.'@odata.type'
+        $isGroupTarget = $targetType -match '(?:exclusionGroupAssignmentTarget|groupAssignmentTarget)$'
+        $id = if ($isGroupTarget -and $target.groupId) { [string]$target.groupId } else { '' }
         if ($id) {
             $parsedId = [Guid]::Empty
             if ([Guid]::TryParse($id, [ref]$parsedId)) { [void]$referencedGroups.Add($parsedId.ToString()) }
@@ -164,7 +323,7 @@ function Add-AssignmentGroup {
             policyName = $PolicyName
             roleScopeTagIds = @($ScopeTags)
             assignmentId = $assignment.id
-            targetType = $target.'@odata.type'
+            targetType = $targetType
             groupId = $id
             filterId = $target.deviceAndAppManagementAssignmentFilterId
             filterType = $target.deviceAndAppManagementAssignmentFilterType
@@ -176,7 +335,7 @@ function Add-AssignmentGroup {
     }
 }
 
-$started = [DateTime]::UtcNow.ToString('o')
+Save-CoverageManifest -RunStatus 'in-progress'
 # Each family records only documented or explicitly probed GET relationships.
 $families = @(
     @{ name='configurationPolicies'; path='deviceManagement/configurationPolicies'; children=@('settings','assignments') },
@@ -203,8 +362,7 @@ $families = @(
     @{ name='autopilotProfiles'; path='deviceManagement/windowsAutopilotDeploymentProfiles'; children=@('assignments') },
     @{ name='enrollmentConfigurations'; path='deviceManagement/deviceEnrollmentConfigurations'; children=@('assignments') },
     @{ name='roleScopeTags'; path='deviceManagement/roleScopeTags'; children=@('assignments') },
-    @{ name='roleAssignments'; path='deviceManagement/roleAssignments'; children=@() },
-    @{ name='roleDefinitions'; path='deviceManagement/roleDefinitions'; children=@() },
+    @{ name='roleDefinitions'; path='deviceManagement/roleDefinitions'; children=@('roleAssignments') },
     @{ name='notificationTemplates'; path='deviceManagement/notificationMessageTemplates'; children=@('localizedNotificationMessages') },
     @{ name='termsAndConditions'; path='deviceManagement/termsAndConditions'; children=@('assignments') },
     @{ name='conditionalAccessPolicies'; path='identity/conditionalAccess/policies'; children=@() }
@@ -222,12 +380,6 @@ foreach ($family in $families) {
         }
         $detail = Get-Collection -Name "$($family.name)/$id/detail" -Uri "$base/$id" -File "families\$($family.name)\$id\detail.json" -IsCollection $false
         $policy = if ($detail.Count) { $detail[0] } else { $parent }
-        if ($family.name -eq 'roleAssignments') {
-            foreach ($value in @($policy.members) + @($policy.scopeMembers) + @($policy.resourceScopes)) {
-                $groupGuid = [Guid]::Empty
-                if ([Guid]::TryParse([string]$value, [ref]$groupGuid)) { [void]$referencedGroups.Add($groupGuid.ToString()) }
-            }
-        }
         if ($family.name -eq 'conditionalAccessPolicies') {
             foreach ($value in @($policy.conditions.users.includeGroups) + @($policy.conditions.users.excludeGroups)) {
                 $groupGuid = [Guid]::Empty
@@ -246,6 +398,23 @@ foreach ($family in $families) {
                     ) | Select-Object -Unique
                 )
                 Add-AssignmentGroup -Assignments $result -PolicyPath "$base/$id" -PolicyName "$($policy.displayName)$($policy.name)" -ScopeTags @($scopeTagIds)
+            }
+            if ($family.name -eq 'roleDefinitions' -and $child -eq 'roleAssignments') {
+                foreach ($roleAssignment in $result) {
+                    foreach ($value in @($roleAssignment.scopeMembers) + @($roleAssignment.resourceScopes)) {
+                        $groupGuid = [Guid]::Empty
+                        if ([Guid]::TryParse([string]$value, [ref]$groupGuid)) {
+                            [void]$referencedGroups.Add($groupGuid.ToString())
+                        } elseif ($value) {
+                            $membershipWarnings.Add([pscustomobject]@{
+                                roleDefinitionId = $id
+                                roleAssignmentId = [string]$roleAssignment.id
+                                groupId = [string]$value
+                                issue = 'Invalid Intune RBAC group ID; membership was not enumerated.'
+                            })
+                        }
+                    }
+                }
             }
             if ($family.name -eq 'groupPolicyConfigurations' -and $child -eq 'definitionValues') {
                 foreach ($definitionValue in $result) {
@@ -302,7 +471,6 @@ foreach ($entry in $standalone) {
 
 $null = Get-Collection -Name 'deviceManagement/tenantSettings' -Uri 'https://graph.microsoft.com/beta/deviceManagement' -File 'inventory\tenantSettings.json' -IsCollection $false
 $queue = [System.Collections.Generic.Queue[string]]::new()
-$enumeratedGroups = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($groupId in @($referencedGroups | Sort-Object)) { $queue.Enqueue($groupId) }
 while ($queue.Count) {
     $groupId = $queue.Dequeue()
@@ -349,28 +517,6 @@ foreach ($device in $managedDevices) {
 $incomplete = @($coverage | Where-Object { $_.status -ne 'complete' }).Count
 Save-Json -Path (Join-Path $root.FullName 'assignment-targets.json') -Value @($assignmentTargets.ToArray())
 Save-Json -Path (Join-Path $root.FullName 'membership-warnings.json') -Value @($membershipWarnings.ToArray())
-Save-Json -Path (Join-Path $root.FullName 'coverage.json') -Value ([ordered]@{
-    tenantId = $TenantId
-    startedUtc = $started
-    completedUtc = [DateTime]::UtcNow.ToString('o')
-    authenticatedAccount = $context.Account
-    grantedScopes = @($context.Scopes)
-    apiStatus = if ($incomplete -or $membershipWarnings.Count) { 'incomplete' } else { 'listed-requests-completed' }
-    incompleteRequests = $incomplete
-    membershipWarnings = $membershipWarnings.Count
-    referencedGroupCount = $referencedGroups.Count
-    enumeratedGroupCount = $enumeratedGroups.Count
-    limitations = @(
-        'Completion covers only requests listed in this manifest, not all Intune portal data.',
-        '200 responses can omit fields or objects because of permissions, scope tags, reporting availability or Graph behavior.',
-        'Collected assignment targets, RBAC group scopes and nested groups are enumerated. Unknown reference shapes require review.',
-        'Filter evaluation, assignment precedence, effective targeting and conflict analysis are not performed.',
-        'Graph collections are not a transactional snapshot and beta APIs may change.',
-        'Run the separate report exporter for supported exportJobs reports. No script guarantees every Intune portal feature has an accessible Graph representation.',
-        'Recovery passwords, decrypted policy secrets, app binaries, endpoint event logs and crash dumps are not retrieved.',
-        'Empty groups, missing membership details and hidden membership must be reconciled with directory permissions and the customer.'
-    )
-    requests = @($coverage.ToArray())
-})
+Save-CoverageManifest -RunStatus $(if ($incomplete -or $membershipWarnings.Count) { 'incomplete' } else { 'complete' })
 Write-Information "Evidence written to $($root.FullName). Failed or partial requests: $incomplete. Read coverage.json." -InformationAction Continue
 if ($incomplete -or $membershipWarnings.Count) { exit 2 }

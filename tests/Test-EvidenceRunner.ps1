@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateSet('local','bootstrap','partial','upload','wrong-tenant','wrong-client','missing-scope')][string]$Scenario = 'local'
+    [ValidateSet('local','bootstrap','partial','upload','wrong-tenant','wrong-client','missing-scope','missing-script-scope')][string]$Scenario = 'local'
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
@@ -11,7 +11,7 @@ $fixture = @{
     Connected=$false; Connects=0; Disconnects=0; Downloads=0; Uploads=0; Gets=0
     Revision=('a'*40); Repository=$repository
 }
-if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope')) { $fixture.Connected=$true }
+if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-script-scope')) { $fixture.Connected=$true }
 function Get-Module {
     param([string]$Name,[switch]$ListAvailable)
     if ($Name -ne 'Microsoft.Graph.Authentication' -or -not $ListAvailable) { throw 'Unexpected module lookup' }
@@ -28,16 +28,17 @@ function Get-MgContext {
         if ($fixture.Scenario -eq 'wrong-client') { $clientId='33333333-3333-3333-3333-333333333333' }
         $scopes=@(
         'DeviceManagementConfiguration.Read.All','DeviceManagementManagedDevices.Read.All','DeviceManagementApps.Read.All',
-        'DeviceManagementServiceConfig.Read.All','DeviceManagementRBAC.Read.All','Policy.Read.All','Group.Read.All',
+        'DeviceManagementScripts.Read.All','DeviceManagementServiceConfig.Read.All','DeviceManagementRBAC.Read.All','Policy.Read.All','Group.Read.All',
         'Member.Read.Hidden','User.Read.All','Device.Read.All','Organization.Read.All'
         )
         if ($fixture.Scenario -eq 'missing-scope') { $scopes=$scopes | Where-Object { $_ -ne 'Member.Read.Hidden' } }
+        if ($fixture.Scenario -eq 'missing-script-scope') { $scopes=$scopes | Where-Object { $_ -ne 'DeviceManagementScripts.Read.All' } }
         [pscustomobject]@{TenantId=$fixture.Tenant;ClientId=$clientId;Account='test@example.invalid';Scopes=$scopes}
     }
 }
 function Connect-MgGraph {
     param($TenantId,$ClientId,$ContextScope,$UseDeviceAuthentication,$NoWelcome,$Scopes)
-    if ($TenantId -ne $fixture.Tenant -or $ClientId -ne $fixture.ClientId -or $ContextScope -ne 'Process' -or -not $UseDeviceAuthentication -or -not $NoWelcome -or 'Member.Read.Hidden' -notin $Scopes -or $Scopes.Count -ne 11) { throw 'Unexpected authentication parameters' }
+    if ($TenantId -ne $fixture.Tenant -or $ClientId -ne $fixture.ClientId -or $ContextScope -ne 'Process' -or -not $UseDeviceAuthentication -or -not $NoWelcome -or 'Member.Read.Hidden' -notin $Scopes -or 'DeviceManagementScripts.Read.All' -notin $Scopes -or $Scopes.Count -ne 12) { throw 'Unexpected authentication parameters' }
     $fixture.Connected=$true
     $fixture.Connects++
 }
@@ -49,7 +50,7 @@ function Disconnect-MgGraph {
 }
 function Invoke-MgGraphRequest {
     [CmdletBinding()]
-    param($Method,$Uri,$OutputType,$Body,$ContentType)
+    param($Method,$Uri,$OutputType,$Body,$ContentType,$StatusCodeVariable,$ResponseHeadersVariable,[switch]$SkipHttpErrorCheck)
     if ($OutputType -ne 'PSObject') { throw 'Unexpected Graph output format' }
     if ($Method -eq 'POST') {
         if ($Uri -ne 'https://graph.microsoft.com/beta/deviceManagement/reports/exportJobs' -or $ContentType -ne 'application/json' -or -not ($Body | ConvertFrom-Json).reportName) { throw 'Unexpected Graph write' }
@@ -57,7 +58,12 @@ function Invoke-MgGraphRequest {
     }
     if ($Method -ne 'GET') { throw 'Unexpected method' }
     $fixture.Gets++
-    if ($fixture.Scenario -eq 'partial' -and $Uri -like '*/assignmentFilters') { throw 'Simulated access denied' }
+    if ($StatusCodeVariable) { Set-Variable -Name $StatusCodeVariable -Value 200 -Scope 1 }
+    if ($ResponseHeadersVariable) { Set-Variable -Name $ResponseHeadersVariable -Value @{} -Scope 1 }
+    if ($fixture.Scenario -eq 'partial' -and $Uri -like '*/assignmentFilters') {
+        if ($StatusCodeVariable) { Set-Variable -Name $StatusCodeVariable -Value 403 -Scope 1 }
+        return [pscustomobject]@{error=[pscustomobject]@{code='Forbidden';message='Simulated access denied'}}
+    }
     [pscustomobject]@{value=@()}
 }
 function Invoke-WebRequest {
@@ -100,7 +106,7 @@ try {
     }
 } catch { $failure=$_.Exception.Message }
 $code=$LASTEXITCODE
-if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope')) {
+if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-script-scope')) {
     if (-not $failure -or $fixture.Gets -or (Test-Path -LiteralPath $OutputDirectory)) { throw "Invalid existing session ($Scenario) was not blocked before collection" }
 } else {
     if ($failure) { throw $failure }

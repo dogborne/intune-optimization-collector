@@ -51,6 +51,7 @@ $requiredScopes = @(
     'DeviceManagementConfiguration.Read.All',
     'DeviceManagementManagedDevices.Read.All',
     'DeviceManagementApps.Read.All',
+    'DeviceManagementScripts.Read.All',
     'DeviceManagementServiceConfig.Read.All',
     'DeviceManagementRBAC.Read.All',
     'Policy.Read.All',
