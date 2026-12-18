@@ -12,8 +12,8 @@ $file = Get-Item -LiteralPath $ArchivePath
 if ($file.PSIsContainer -or $file.Length -eq 0) { throw 'ArchivePath must identify a non-empty file.' }
 if ($file.Length -gt 5000MB) { throw 'This single-request uploader supports files no larger than 5,000 MiB.' }
 
-Write-Information "Archive: $($file.FullName)" -InformationAction Continue
-Write-Information "SHA-256: $((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash)" -InformationAction Continue
+Write-Host "Archive: $($file.FullName)" -ForegroundColor Green -InformationAction Continue
+Write-Host "SHA-256: $((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash)" -ForegroundColor Green -InformationAction Continue
 $secureUrl = Read-Host -Prompt 'Paste the short-lived, write-only blob SAS URL' -AsSecureString
 $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureUrl)
 try {
@@ -64,7 +64,7 @@ try {
         if ($detail -match '(?i)RequestId[:>]\s*([0-9a-f-]{36})') { $requestId = $Matches[1] }
         throw "Upload failed (HTTP status: $status; storage code: $storageCode; request ID: $requestId). Check network access, SAS validity and blob name; the URL has been omitted."
     }
-    Write-Information 'Upload request completed. Download the blob through the approved route and compare its SHA-256 with the value above.' -InformationAction Continue
+    Write-Host 'Upload request completed. Download the blob through the approved route and compare its SHA-256 with the value above.' -ForegroundColor Green -InformationAction Continue
 } finally {
     $sasUrl = $null
     $secureUrl = $null

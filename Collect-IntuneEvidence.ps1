@@ -369,7 +369,7 @@ $families = @(
 )
 
 foreach ($family in $families) {
-    Write-Information "Collecting $($family.name)" -InformationAction Continue
+    Write-Host "Collecting $($family.name)" -ForegroundColor Green -InformationAction Continue
     $base = "https://graph.microsoft.com/beta/$($family.path)"
     $parents = Get-Collection -Name $family.name -Uri $base -File "families\$($family.name)\index.json"
     foreach ($parent in $parents) {
@@ -464,12 +464,13 @@ $standalone = @(
 )
 $managedDevices = @()
 foreach ($entry in $standalone) {
-    Write-Information "Collecting $($entry.name)" -InformationAction Continue
+    Write-Host "Collecting $($entry.name)" -ForegroundColor Green -InformationAction Continue
     $data = Get-Collection -Name $entry.name -Uri "https://graph.microsoft.com/beta/$($entry.path)" -File "inventory\$($entry.name).json"
     if ($entry.name -eq 'managedDevices') { $managedDevices = $data }
 }
 
 $null = Get-Collection -Name 'deviceManagement/tenantSettings' -Uri 'https://graph.microsoft.com/beta/deviceManagement' -File 'inventory\tenantSettings.json' -IsCollection $false
+Write-Host "Collecting referenced group memberships ($($referencedGroups.Count) initial groups; nested groups may add more)..." -ForegroundColor Cyan -InformationAction Continue
 $queue = [System.Collections.Generic.Queue[string]]::new()
 foreach ($groupId in @($referencedGroups | Sort-Object)) { $queue.Enqueue($groupId) }
 while ($queue.Count) {
@@ -490,6 +491,7 @@ while ($queue.Count) {
     }
 }
 
+Write-Host "Collecting per-device evidence for $($managedDevices.Count) managed devices..." -ForegroundColor Cyan -InformationAction Continue
 foreach ($device in $managedDevices) {
     $id = [string]$device.id
     if ($id -notmatch '^[A-Za-z0-9_-]+$') {
@@ -518,5 +520,6 @@ $incomplete = @($coverage | Where-Object { $_.status -ne 'complete' }).Count
 Save-Json -Path (Join-Path $root.FullName 'assignment-targets.json') -Value @($assignmentTargets.ToArray())
 Save-Json -Path (Join-Path $root.FullName 'membership-warnings.json') -Value @($membershipWarnings.ToArray())
 Save-CoverageManifest -RunStatus $(if ($incomplete -or $membershipWarnings.Count) { 'incomplete' } else { 'complete' })
-Write-Information "Evidence written to $($root.FullName). Failed or partial requests: $incomplete. Read coverage.json." -InformationAction Continue
+$summaryColor = if ($incomplete -or $membershipWarnings.Count) { 'Yellow' } else { 'Green' }
+Write-Host "Evidence written to $($root.FullName). Failed or partial requests: $incomplete. Read coverage.json." -ForegroundColor $summaryColor -InformationAction Continue
 if ($incomplete -or $membershipWarnings.Count) { exit 2 }

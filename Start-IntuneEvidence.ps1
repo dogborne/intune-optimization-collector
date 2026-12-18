@@ -32,7 +32,7 @@ if ($missing.Count) {
         $url = "https://raw.githubusercontent.com/dogborne/intune-optimization-collector/$RepositoryRevision/$name"
         Invoke-WebRequest -Uri $url -UseBasicParsing -OutFile (Join-Path $scriptDirectory $name) -ErrorAction Stop
     }
-    Write-Information "Downloaded collection components at revision $RepositoryRevision to $scriptDirectory." -InformationAction Continue
+    Write-Host "Downloaded collection components at revision $RepositoryRevision to $scriptDirectory." -ForegroundColor Cyan -InformationAction Continue
     $runArguments = @{}
     foreach ($key in $PSBoundParameters.Keys) { $runArguments[$key] = $PSBoundParameters[$key] }
     $runArguments.RepositoryRevision = $RepositoryRevision
@@ -42,7 +42,7 @@ if ($missing.Count) {
 
 if (-not (Get-Module -ListAvailable -Name Microsoft.Graph.Authentication)) {
     if ($SkipModuleInstall) { throw 'Microsoft.Graph.Authentication is missing; install it through the approved process.' }
-    Write-Information 'Microsoft.Graph.Authentication is missing; installing only that module in CurrentUser scope.' -InformationAction Continue
+    Write-Host 'Microsoft.Graph.Authentication is missing; installing only that module in CurrentUser scope.' -ForegroundColor Yellow -InformationAction Continue
     Install-Module Microsoft.Graph.Authentication -Scope CurrentUser -Repository PSGallery -ErrorAction Stop
 }
 Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
@@ -83,17 +83,19 @@ try {
         $connect = @{TenantId=$expectedTenant;ContextScope='Process';UseDeviceAuthentication=$true;NoWelcome=$true}
         if ($ClientId -ne [Guid]::Empty) { $connect.ClientId = $ClientId.ToString() }
         $connect.Scopes = $requiredScopes
-        Write-Information 'Complete the device-code sign-in shown below. Do not pipe this command or start a transcript before sign-in.' -InformationAction Continue
+        Write-Host 'Complete the device-code sign-in shown below. Do not pipe this command or start a transcript before sign-in.' -ForegroundColor Yellow -InformationAction Continue
         Connect-MgGraph @connect
         $connectedHere = $true
     }
     if ((Get-MgContext).TenantId -ine $expectedTenant) { throw 'Graph tenant guard failed.' }
     $null = New-Item -ItemType Directory -Path $runDirectory -ErrorAction Stop
+    Write-Host 'Collecting Intune configuration and device evidence...' -ForegroundColor Cyan -InformationAction Continue
     $global:LASTEXITCODE = 0
     & (Join-Path $scriptDirectory 'Collect-IntuneEvidence.ps1') -TenantId $expectedTenant -OutputDirectory (Join-Path $runDirectory 'configuration')
     if ($LASTEXITCODE -eq 2) { $incomplete = $true }
     elseif ($LASTEXITCODE -ne 0) { throw "Configuration collector exited with code $LASTEXITCODE." }
     if (-not (Test-Path -LiteralPath (Join-Path $runDirectory 'configuration\coverage.json'))) { throw 'Configuration coverage manifest is missing.' }
+    Write-Host 'Exporting Intune reports...' -ForegroundColor Cyan -InformationAction Continue
     $global:LASTEXITCODE = 0
     & (Join-Path $scriptDirectory 'Export-IntuneEvidenceReports.ps1') -TenantId $expectedTenant -OutputDirectory (Join-Path $runDirectory 'reports')
     if ($LASTEXITCODE -eq 2) { $incomplete = $true }
@@ -101,11 +103,11 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $runDirectory 'reports\coverage.json'))) { throw 'Report coverage manifest is missing.' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($runDirectory,$archivePath)
-    Write-Information "Archive: $archivePath" -InformationAction Continue
-    Write-Information "SHA-256: $((Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash)" -InformationAction Continue
+    Write-Host "Archive: $archivePath" -ForegroundColor Green -InformationAction Continue
+    Write-Host "SHA-256: $((Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash)" -ForegroundColor Green -InformationAction Continue
     if ($incomplete) { Write-Warning 'Some requests or memberships need review. The archive is partial evidence, not verified complete portal coverage.' }
     if ($Upload) {
-        Write-Information 'Collection finished. Generate a fresh write-only SAS locally for the archive filename above, then paste it at the hidden prompt.' -InformationAction Continue
+        Write-Host 'Collection finished. Generate a fresh write-only SAS locally for the archive filename above, then paste it at the hidden prompt.' -ForegroundColor Yellow -InformationAction Continue
         & (Join-Path $scriptDirectory 'Send-IntuneEvidence.ps1') -ArchivePath $archivePath -StorageAccountName $StorageAccountName -ContainerName $ContainerName
     }
 } finally {

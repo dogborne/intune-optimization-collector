@@ -26,7 +26,7 @@ $started = [DateTime]::UtcNow.ToString('o')
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 foreach ($name in @($ReportName | Select-Object -Unique)) {
-    Write-Information "Exporting Intune report: $name" -InformationAction Continue
+    Write-Host "Exporting Intune report: $name" -ForegroundColor Green -InformationAction Continue
     $record = [ordered]@{
         reportName = $name
         filter = $Filter
@@ -106,5 +106,6 @@ $manifest = [ordered]@{
 }
 [System.IO.File]::WriteAllText((Join-Path $root.FullName 'coverage.json'),
     (ConvertTo-Json $manifest -Depth 20 -WarningAction Stop), [System.Text.UTF8Encoding]::new($false))
-Write-Information "Report exports finished. Failed reports: $failed. Read coverage.json; do not equate failures with empty reports." -InformationAction Continue
+$summaryColor = if ($failed) { 'Yellow' } else { 'Green' }
+Write-Host "Report exports finished. Failed reports: $failed. Read coverage.json; do not equate failures with empty reports." -ForegroundColor $summaryColor -InformationAction Continue
 if ($failed) { exit 2 }
