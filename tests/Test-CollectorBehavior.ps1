@@ -42,6 +42,8 @@ function Start-Sleep {
     [System.IO.File]::AppendAllText('__SLEEPS__', "$Seconds$([Environment]::NewLine)")
 }
 
+function Get-Random { param([int]$Minimum,[int]$Maximum) return 1 }
+
 function Invoke-MgGraphRequest {
     [CmdletBinding()]
     param(
@@ -194,7 +196,7 @@ try {
     }
     $throttledRequests = @($requestedUris | Where-Object { $_ -eq 'https://graph.microsoft.com/beta/deviceManagement/assignmentFilters' })
     $sleepSeconds = @(Get-Content -LiteralPath $sleepJournalPath | ForEach-Object { [int]$_ })
-    if ($throttledRequests.Count -ne 2 -or $sleepSeconds.Count -ne 1 -or $sleepSeconds[0] -ne 7) {
+    if ($throttledRequests.Count -ne 2 -or $sleepSeconds.Count -ne 1 -or $sleepSeconds[0] -ne 8) {
         throw 'Retry-After was not honored for the retry.'
     }
     if ($journal.Count -ne $manifest.requests.Count) { throw 'The request journal and coverage manifest do not reconcile.' }

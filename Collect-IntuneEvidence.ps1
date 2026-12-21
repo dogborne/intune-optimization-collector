@@ -28,6 +28,7 @@ $script:graphThrottleFailureLimit = 3
 $script:sdkRetryExhaustionFailures = 0
 $script:graphRetryCircuitOpen = $false
 $script:collectionStopReason = $null
+$script:deviceStatusReportLimited = $false
 
 function Save-Json {
     param([string]$Path, $Value)
@@ -140,6 +141,7 @@ function Save-CoverageManifest {
         throttleFailures = $script:graphThrottleFailures
         sdkRetryExhaustionFailures = $script:sdkRetryExhaustionFailures
         stopReason = $script:collectionStopReason
+        deviceStatusReportLimited = $script:deviceStatusReportLimited
         authenticatedAccount = $context.Account
         grantedScopes = @($context.Scopes)
         apiStatus = if ($incompleteRequests -or $membershipWarnings.Count) { 'incomplete' } else { 'listed-requests-completed' }
@@ -218,7 +220,7 @@ function Invoke-GraphRead {
                 }
                 $exception = $exception.InnerException
             }
-            if (-not $retryable -or $attempt -ge $maxRetries) {
+            if (-not $retryable) {
                 if ($details.statusCode -eq 429) { Register-GraphThrottleFailure }
                 throw
             }
@@ -229,25 +231,36 @@ function Invoke-GraphRead {
                 if ([int]::TryParse($details.retryAfter, [ref]$retrySeconds)) {
                     if ($retrySeconds -gt 120) {
                         if ($details.statusCode -eq 429) { Register-GraphThrottleFailure }
+                        $script:graphRetryCircuitOpen = $true
+                        $script:collectionStopReason = "Microsoft Graph requested a retry delay of $retrySeconds seconds, exceeding the 120-second automatic wait limit."
                         $failure = [System.InvalidOperationException]::new("Microsoft Graph requested a Retry-After of $retrySeconds seconds; automatic waits are limited to 120 seconds. Retry this collection later.")
                         $failure.Data['GraphHttpStatus'] = $details.statusCode
                         $failure.Data['GraphRetryAfter'] = $details.retryAfter
                         if ($details.requestId) { $failure.Data['GraphRequestId'] = $details.requestId }
                         throw $failure
                     }
-                    if ($retrySeconds -gt 0) { $delay = $retrySeconds }
+                    if ($retrySeconds -gt 0) { $delay = [Math]::Max($delay, $retrySeconds) }
                 } elseif ([DateTimeOffset]::TryParse($details.retryAfter, [ref]$retryDate)) {
                     $retrySeconds = [int][Math]::Ceiling(($retryDate - [DateTimeOffset]::UtcNow).TotalSeconds)
                     if ($retrySeconds -gt 120) {
                         if ($details.statusCode -eq 429) { Register-GraphThrottleFailure }
+                        $script:graphRetryCircuitOpen = $true
+                        $script:collectionStopReason = "Microsoft Graph requested a retry delay of $retrySeconds seconds, exceeding the 120-second automatic wait limit."
                         $failure = [System.InvalidOperationException]::new("Microsoft Graph requested a Retry-After of $retrySeconds seconds; automatic waits are limited to 120 seconds. Retry this collection later.")
                         $failure.Data['GraphHttpStatus'] = $details.statusCode
                         $failure.Data['GraphRetryAfter'] = $details.retryAfter
                         if ($details.requestId) { $failure.Data['GraphRequestId'] = $details.requestId }
                         throw $failure
                     }
-                    if ($retrySeconds -gt 0) { $delay = $retrySeconds }
+                    if ($retrySeconds -gt 0) { $delay = [Math]::Max($delay, $retrySeconds) }
                 }
+            }
+            if ($attempt -ge $maxRetries) {
+                if ($details.statusCode -eq 429) { Register-GraphThrottleFailure }
+                throw
+            }
+            if ($details.statusCode -eq 429) {
+                $delay = [Math]::Min(120, $delay + (Get-Random -Minimum 1 -Maximum 4))
             }
             $statusText = if ($details.statusCode) { "HTTP $($details.statusCode)" } else { 'transient transport error' }
             Write-Warning "Graph $statusText; retrying the same GET in $delay seconds (retry $($attempt + 1)/$maxRetries)."
@@ -332,6 +345,26 @@ function Get-Collection {
     [System.IO.File]::AppendAllText((Join-Path $root.FullName 'requests.jsonl'),
         ((ConvertTo-Json -InputObject $record -Compress -Depth 10) + [Environment]::NewLine),
         [System.Text.UTF8Encoding]::new($false))
+    if ($code -eq 429 -and $Name -match '^deviceConfigurations/[^/]+/deviceStatuses$' -and
+        $failure -match '(?i)you have reached the tenant limit for this report') {
+        $script:deviceStatusReportLimited = $true
+        $waitSeconds = 8
+        $seconds = 0
+        $date = [DateTimeOffset]::MinValue
+        if ($retryAfter -and [int]::TryParse($retryAfter, [ref]$seconds)) {
+            $waitSeconds = [Math]::Max($waitSeconds, $seconds)
+        } elseif ($retryAfter -and [DateTimeOffset]::TryParse($retryAfter, [ref]$date)) {
+            $waitSeconds = [Math]::Max($waitSeconds, [int][Math]::Ceiling(($date - [DateTimeOffset]::UtcNow).TotalSeconds))
+        }
+        Write-Warning 'The device configuration device-status report reached its tenant limit. Remaining requests for this report will be marked skipped; the remaining evidence may be incomplete.'
+        if ($waitSeconds -gt 120) {
+            $script:graphRetryCircuitOpen = $true
+            $script:collectionStopReason = "Microsoft Graph requested a retry delay of $waitSeconds seconds, exceeding the 120-second automatic wait limit."
+        } elseif (-not $script:graphRetryCircuitOpen) {
+            Write-Warning "Waiting $waitSeconds seconds before continuing other collection."
+            Start-Sleep -Seconds $waitSeconds
+        }
+    }
     if ($script:graphRetryCircuitOpen) {
         Save-Json -Path (Join-Path $root.FullName 'assignment-targets.json') -Value @($assignmentTargets.ToArray())
         Save-Json -Path (Join-Path $root.FullName 'membership-warnings.json') -Value @($membershipWarnings.ToArray())
@@ -350,6 +383,19 @@ function Add-CoverageFailure {
     Write-Warning "$Name : $Message"
     $record = [pscustomobject]@{
         name=$Name; request=$Uri; file=$null; status='failed'; pages=0; count=0; error=$Message
+    }
+    $coverage.Add($record)
+    [System.IO.File]::AppendAllText((Join-Path $root.FullName 'requests.jsonl'),
+        ((ConvertTo-Json $record -Compress -Depth 10) + [Environment]::NewLine),
+        [System.Text.UTF8Encoding]::new($false))
+    if ($coverage.Count % 25 -eq 0) { Save-CoverageManifest -RunStatus 'in-progress' }
+}
+
+function Add-SkippedReport {
+    param([string]$Name, [string]$Uri)
+    $record = [pscustomobject]@{
+        name=$Name; request=$Uri; file=$null; status='skipped'; pages=0; count=$null
+        error='Not requested because the device configuration device-status report returned a tenant report limit.'
     }
     $coverage.Add($record)
     [System.IO.File]::AppendAllText((Join-Path $root.FullName 'requests.jsonl'),
@@ -448,6 +494,10 @@ foreach ($family in $families) {
             }
         }
         foreach ($child in $family.children) {
+            if ($family.name -eq 'deviceConfigurations' -and $child -eq 'deviceStatuses' -and $script:deviceStatusReportLimited) {
+                Add-SkippedReport -Name "$($family.name)/$id/$child" -Uri "$base/$id/$child"
+                continue
+            }
             $result = Get-Collection -Name "$($family.name)/$id/$child" -Uri "$base/$id/$child" -File "families\$($family.name)\$id\$child.json"
             if ($child -eq 'assignments') {
                 $scopeTagIds = @(

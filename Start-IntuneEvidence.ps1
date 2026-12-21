@@ -97,7 +97,7 @@ try {
     $configurationManifestPath = Join-Path $runDirectory 'configuration\coverage.json'
     if (-not (Test-Path -LiteralPath $configurationManifestPath)) { throw 'Configuration coverage manifest is missing.' }
     $configurationManifest = Get-Content -LiteralPath $configurationManifestPath -Raw | ConvertFrom-Json
-    if ($configurationManifest.retryCircuitOpen -or $configurationManifest.throttleCircuitOpen) {
+    if ($configurationManifest.retryCircuitOpen -or $configurationManifest.throttleCircuitOpen -or $configurationManifest.deviceStatusReportLimited) {
         $incomplete = $true
         $reportsDirectory = Join-Path $runDirectory 'reports'
         $null = New-Item -ItemType Directory -Path $reportsDirectory -ErrorAction Stop
@@ -106,7 +106,7 @@ try {
             startedUtc = [DateTime]::UtcNow.ToString('o')
             completedUtc = [DateTime]::UtcNow.ToString('o')
             runStatus = 'skipped'
-            skipReason = if ($configurationManifest.stopReason) { $configurationManifest.stopReason } else { 'Configuration collection stopped by the Graph retry safeguard. See configuration\coverage.json for details.' }
+            skipReason = if ($configurationManifest.stopReason) { $configurationManifest.stopReason } elseif ($configurationManifest.deviceStatusReportLimited) { 'A device configuration status report returned a tenant report limit; report exports were skipped as a precaution.' } else { 'Configuration collection stopped by the Graph retry safeguard. See configuration\coverage.json for details.' }
             attemptedReports = 0
             failedReports = 0
             reports = @()
