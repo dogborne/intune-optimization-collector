@@ -9,6 +9,7 @@ param(
     [ValidatePattern('^[a-z0-9]{3,24}$')][string]$StorageAccountName,
     [ValidatePattern('^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$')][string]$ContainerName = 'drop',
     [switch]$SkipModuleInstall,
+    [switch]$BulkConfigurationStatus,
     [ValidatePattern('^[a-fA-F0-9]{40}$')][string]$RepositoryRevision
 )
 
@@ -89,15 +90,47 @@ try {
     }
     if ((Get-MgContext).TenantId -ine $expectedTenant) { throw 'Graph tenant guard failed.' }
     $null = New-Item -ItemType Directory -Path $runDirectory -ErrorAction Stop
-    Write-Host 'Collecting Intune configuration and device evidence...' -ForegroundColor Cyan -InformationAction Continue
-    $global:LASTEXITCODE = 0
-    & (Join-Path $scriptDirectory 'Collect-IntuneEvidence.ps1') -TenantId $expectedTenant -OutputDirectory (Join-Path $runDirectory 'configuration')
-    if ($LASTEXITCODE -eq 2) { $incomplete = $true }
-    elseif ($LASTEXITCODE -ne 0) { throw "Configuration collector exited with code $LASTEXITCODE." }
+    $bulkReportFailed = $false
+    $bulkThrottled = $false
+    if ($BulkConfigurationStatus) {
+        Write-Host 'Exporting the bulk configuration device-status report first...' -ForegroundColor Cyan -InformationAction Continue
+        $columns = @('PolicyId','PolicyName','IntuneDeviceId','DeviceName','UPN','PolicyStatus',
+            'PspdpuLastModifiedTimeUtc','UnifiedPolicyPlatformType','UnifiedPolicyType','ReportStatus')
+        $global:LASTEXITCODE = 0
+        & (Join-Path $scriptDirectory 'Export-IntuneEvidenceReports.ps1') -TenantId $expectedTenant `
+            -OutputDirectory (Join-Path $runDirectory 'bulk-configuration-status') `
+            -ReportName 'DeviceStatusesByConfigurationProfile' -SelectColumn $columns
+        if ($LASTEXITCODE -eq 2) { $incomplete = $true; $bulkReportFailed = $true }
+        elseif ($LASTEXITCODE -ne 0) { throw "Bulk report exporter exited with code $LASTEXITCODE." }
+        $bulkManifest = Get-Content -LiteralPath (Join-Path $runDirectory 'bulk-configuration-status\coverage.json') -Raw | ConvertFrom-Json
+        $bulkThrottled = [bool]$bulkManifest.stoppedForThrottling
+    }
+    if ($bulkThrottled) {
+        $configurationDirectory = Join-Path $runDirectory 'configuration'
+        $null = New-Item -ItemType Directory -Path $configurationDirectory -ErrorAction Stop
+        $skippedConfiguration = [ordered]@{
+            tenantId = $expectedTenant
+            runStatus = 'skipped'
+            stopReason = 'The initial bulk export encountered throttling or SDK retry exhaustion. Configuration collection was not started.'
+            retryCircuitOpen = $false
+            throttleCircuitOpen = $false
+            requests = @()
+        }
+        [IO.File]::WriteAllText((Join-Path $configurationDirectory 'coverage.json'),
+            (ConvertTo-Json $skippedConfiguration -Depth 10 -WarningAction Stop), [Text.UTF8Encoding]::new($false))
+        Write-Warning $skippedConfiguration.stopReason
+    } else {
+        Write-Host 'Collecting Intune configuration and device evidence...' -ForegroundColor Cyan -InformationAction Continue
+        $global:LASTEXITCODE = 0
+        & (Join-Path $scriptDirectory 'Collect-IntuneEvidence.ps1') -TenantId $expectedTenant `
+            -OutputDirectory (Join-Path $runDirectory 'configuration') -SkipLegacyDeviceStatuses:$BulkConfigurationStatus
+        if ($LASTEXITCODE -eq 2) { $incomplete = $true }
+        elseif ($LASTEXITCODE -ne 0) { throw "Configuration collector exited with code $LASTEXITCODE." }
+    }
     $configurationManifestPath = Join-Path $runDirectory 'configuration\coverage.json'
     if (-not (Test-Path -LiteralPath $configurationManifestPath)) { throw 'Configuration coverage manifest is missing.' }
     $configurationManifest = Get-Content -LiteralPath $configurationManifestPath -Raw | ConvertFrom-Json
-    if ($configurationManifest.retryCircuitOpen -or $configurationManifest.throttleCircuitOpen -or $configurationManifest.deviceStatusReportLimited) {
+    if ($bulkReportFailed -or $configurationManifest.retryCircuitOpen -or $configurationManifest.throttleCircuitOpen -or $configurationManifest.deviceStatusReportLimited) {
         $incomplete = $true
         $reportsDirectory = Join-Path $runDirectory 'reports'
         $null = New-Item -ItemType Directory -Path $reportsDirectory -ErrorAction Stop
@@ -106,7 +139,7 @@ try {
             startedUtc = [DateTime]::UtcNow.ToString('o')
             completedUtc = [DateTime]::UtcNow.ToString('o')
             runStatus = 'skipped'
-            skipReason = if ($configurationManifest.stopReason) { $configurationManifest.stopReason } elseif ($configurationManifest.deviceStatusReportLimited) { 'A device configuration status report returned a tenant report limit; report exports were skipped as a precaution.' } else { 'Configuration collection stopped by the Graph retry safeguard. See configuration\coverage.json for details.' }
+            skipReason = if ($configurationManifest.stopReason) { $configurationManifest.stopReason } elseif ($bulkReportFailed) { 'The initial bulk report failed; further report exports were skipped as a precaution. See bulk-configuration-status\coverage.json.' } elseif ($configurationManifest.deviceStatusReportLimited) { 'A device configuration status report returned a tenant report limit; report exports were skipped as a precaution.' } else { 'Configuration collection stopped by the Graph retry safeguard. See configuration\coverage.json for details.' }
             attemptedReports = 0
             failedReports = 0
             reports = @()
@@ -120,7 +153,13 @@ try {
     } else {
         Write-Host 'Exporting Intune reports...' -ForegroundColor Cyan -InformationAction Continue
         $global:LASTEXITCODE = 0
-        & (Join-Path $scriptDirectory 'Export-IntuneEvidenceReports.ps1') -TenantId $expectedTenant -OutputDirectory (Join-Path $runDirectory 'reports')
+        $reportArguments = @{ TenantId=$expectedTenant; OutputDirectory=(Join-Path $runDirectory 'reports') }
+        if ($BulkConfigurationStatus) {
+            $catalog = Get-Content -LiteralPath (Join-Path $scriptDirectory 'IntuneReportNames.json') -Raw | ConvertFrom-Json
+            $reportArguments.ReportName = @($catalog | Where-Object { $_ -ne 'DeviceStatusesByConfigurationProfile' })
+            if (-not $reportArguments.ReportName.Count) { throw 'No remaining report names were found in the report catalog.' }
+        }
+        & (Join-Path $scriptDirectory 'Export-IntuneEvidenceReports.ps1') @reportArguments
         if ($LASTEXITCODE -eq 2) { $incomplete = $true }
         elseif ($LASTEXITCODE -ne 0) { throw "Report exporter exited with code $LASTEXITCODE." }
     }

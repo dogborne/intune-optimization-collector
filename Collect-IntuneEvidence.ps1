@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)]
     [string]$OutputDirectory,
-    [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$TenantId
+    [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$TenantId,
+    [switch]$SkipLegacyDeviceStatuses
 )
 
 $ErrorActionPreference = 'Stop'
@@ -142,6 +143,7 @@ function Save-CoverageManifest {
         sdkRetryExhaustionFailures = $script:sdkRetryExhaustionFailures
         stopReason = $script:collectionStopReason
         deviceStatusReportLimited = $script:deviceStatusReportLimited
+        legacyDeviceStatusesSkippedByRequest = $SkipLegacyDeviceStatuses.IsPresent
         authenticatedAccount = $context.Account
         grantedScopes = @($context.Scopes)
         apiStatus = if ($incompleteRequests -or $membershipWarnings.Count) { 'incomplete' } else { 'listed-requests-completed' }
@@ -392,10 +394,10 @@ function Add-CoverageFailure {
 }
 
 function Add-SkippedReport {
-    param([string]$Name, [string]$Uri)
+    param([string]$Name, [string]$Uri, [string]$Reason)
     $record = [pscustomobject]@{
         name=$Name; request=$Uri; file=$null; status='skipped'; pages=0; count=$null
-        error='Not requested because the device configuration device-status report returned a tenant report limit.'
+        error=$Reason
     }
     $coverage.Add($record)
     [System.IO.File]::AppendAllText((Join-Path $root.FullName 'requests.jsonl'),
@@ -494,8 +496,14 @@ foreach ($family in $families) {
             }
         }
         foreach ($child in $family.children) {
-            if ($family.name -eq 'deviceConfigurations' -and $child -eq 'deviceStatuses' -and $script:deviceStatusReportLimited) {
-                Add-SkippedReport -Name "$($family.name)/$id/$child" -Uri "$base/$id/$child"
+            if ($family.name -eq 'deviceConfigurations' -and $child -eq 'deviceStatuses' -and
+                ($SkipLegacyDeviceStatuses -or $script:deviceStatusReportLimited)) {
+                $reason = if ($SkipLegacyDeviceStatuses) {
+                    'Not requested in bulk-report mode. The export is not verified equivalent to this endpoint.'
+                } else {
+                    'Not requested because the device configuration device-status report returned a tenant report limit.'
+                }
+                Add-SkippedReport -Name "$($family.name)/$id/$child" -Uri "$base/$id/$child" -Reason $reason
                 continue
             }
             $result = Get-Collection -Name "$($family.name)/$id/$child" -Uri "$base/$id/$child" -File "families\$($family.name)\$id\$child.json"
