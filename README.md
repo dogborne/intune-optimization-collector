@@ -57,6 +57,17 @@ All Graph requests in the expanded collector, including export submissions and p
 
 After updating, **close the affected PowerShell process and open a fresh one**, then sign in again on the authorised collection host. Updating the scripts in an already affected process does not restore its SDK state. Keep earlier output directories; each new run creates a separate directory. A URI-format exception now stops configuration collection at the first affected request or marks remaining report exports skipped, preserving partial evidence rather than repeating the same local error across the catalog. Report manifests distinguish this as `stoppedForClientError`, not throttling. If the initial bulk report hits this error, configuration and remaining report requests are not started.
 
+For a bounded tenant-side confirmation without copying script files, run the following from PowerShell on the authorised host, replacing the tenant and public-client GUIDs. This starts a separate, profile-free Windows PowerShell process:
+
+```powershell
+powershell.exe -NoProfile -Command "
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/dogborne/intune-optimization-collector/main/Test-IntuneSdkRecovery.ps1' -ErrorAction Stop))) -TenantId '<tenant-guid>' -ClientId '<public-client-app-guid>'
+"
+```
+
+`Test-IntuneSdkRecovery.ps1` requires the existing `Microsoft.Graph.Authentication` module and uses device-code sign-in with `DeviceManagementConfiguration.Read.All` and `Organization.Read.All`. It downloads the corrected exporter from a fixed revision, verifies its SHA-256, exports only `DeviceStatusesByConfigurationProfile`, then performs an organization GET after the exporter's retry-setting reset. A green `PASS` confirms this SDK lifecycle, not report-row completeness. Evidence stays in a new directory under `C:\IntuneAssessmentData` (override with `-OutputRoot`); no full collection or upload starts. Failed exports stop before the follow-up GET. The connection is disconnected on completion or failure.
+
 `tests\Test-GraphSdkLifecycle.ps1` exercises the actual installed authentication SDK through bulk export, configuration collection, further exports and HTTP-client rebuilds using an in-memory HTTP handler. Run it in a fresh `powershell -NoProfile` or `pwsh -NoProfile` process with `-File .\tests\Test-GraphSdkLifecycle.ps1`. It does not sign in, acquire tokens or make network requests; its successful synthetic exports do not establish tenant report availability or completeness.
 
 Three HTTP 429 request failures after bounded retry handling, or three SDK retry-exhaustion failures, open a circuit even when other requests succeed between failures: configuration collection stops with an incomplete manifest, the launcher skips report exports, and the partial evidence is archived with exit code `2`. A requested retry delay over 120 seconds also stops configuration collection rather than continuing earlier than requested. The manifest records `retryCircuitOpen`, `stopReason`, `throttleFailures` and `sdkRetryExhaustionFailures`; request records identify `sdkRetriesExhausted`. A 429 response that recovers within the retry limit does not count as a failed request. An SDK retry-exhaustion message alone is not proof of HTTP 429: an unavailable HTTP status remains null.
