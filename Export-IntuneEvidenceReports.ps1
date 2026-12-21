@@ -26,16 +26,20 @@ foreach ($name in $ReportName) {
 }
 $root = New-Item -ItemType Directory -Path $OutputDirectory
 $records = [System.Collections.Generic.List[object]]::new()
-$base = 'https://graph.microsoft.com/beta/deviceManagement/reports/exportJobs'
+# Absolute SDK request URLs can replace its authentication environment without preserving the sign-in endpoint.
+$base = '/beta/deviceManagement/reports/exportJobs'
 $started = [DateTime]::UtcNow.ToString('o')
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $exportThrottleStop = $false
+$exportClientStop = $false
 $previousMaxRetry = [int](Get-MgRequestContext).MaxRetry
 try {
 Set-MgRequestContext -MaxRetry 0 -ErrorAction Stop | Out-Null
 foreach ($name in @($ReportName | Select-Object -Unique)) {
-    if ($exportThrottleStop) {
+    if ($exportClientStop) {
+        Write-Host "Skipping Intune report after a local SDK URI error: $name" -ForegroundColor Yellow -InformationAction Continue
+    } elseif ($exportThrottleStop) {
         Write-Host "Skipping Intune report after throttling: $name" -ForegroundColor Yellow -InformationAction Continue
     } else {
         Write-Host "Exporting Intune report: $name" -ForegroundColor Green -InformationAction Continue
@@ -52,7 +56,10 @@ foreach ($name in @($ReportName | Select-Object -Unique)) {
         error = $null
     }
     try {
-        if ($exportThrottleStop) {
+        if ($exportClientStop) {
+            $record.status = 'skipped'
+            $record.error = 'Not requested because the Graph SDK could not construct a request or authentication URI. Start a fresh PowerShell process before retrying.'
+        } elseif ($exportThrottleStop) {
             $record.status = 'skipped'
             $record.error = 'Not requested because an earlier export encountered throttling or SDK retry exhaustion.'
         } else {
@@ -108,6 +115,10 @@ foreach ($name in @($ReportName | Select-Object -Unique)) {
         $record.error = $_.Exception.Message -replace 'https://\S+', '[URL REDACTED]'
         $exception = $_.Exception
         for ($depth = 0; $exception -and $depth -lt 8; $depth++) {
+            if ($exception -is [System.UriFormatException]) {
+                $exportClientStop = $true
+                break
+            }
             $status = $exception.PSObject.Properties['ResponseStatusCode']
             if (-not $status) { $status = $exception.PSObject.Properties['StatusCode'] }
             if (-not $status -and $exception.PSObject.Properties['Response'] -and $exception.Response) {
@@ -147,6 +158,7 @@ $manifest = [ordered]@{
     failedReports = $failed
     skippedReports = $skipped
     stoppedForThrottling = $exportThrottleStop
+    stoppedForClientError = $exportClientStop
     limitations = @(
         'Default exports are requested without a filter or column selection. Selected columns are checked against the CSV header; that does not verify row completeness. Some reports require a policy/device/app-specific filter or a tenant feature/license.',
         'A failed report is not evidence that the feature is absent. Reconcile the error and rerun that report with documented parameters.',

@@ -92,6 +92,7 @@ try {
     $null = New-Item -ItemType Directory -Path $runDirectory -ErrorAction Stop
     $bulkReportFailed = $false
     $bulkThrottled = $false
+    $bulkClientFailure = $false
     if ($BulkConfigurationStatus) {
         Write-Host 'Exporting the bulk configuration device-status report first...' -ForegroundColor Cyan -InformationAction Continue
         $columns = @('PolicyId','PolicyName','IntuneDeviceId','DeviceName','UPN','PolicyStatus',
@@ -104,14 +105,19 @@ try {
         elseif ($LASTEXITCODE -ne 0) { throw "Bulk report exporter exited with code $LASTEXITCODE." }
         $bulkManifest = Get-Content -LiteralPath (Join-Path $runDirectory 'bulk-configuration-status\coverage.json') -Raw | ConvertFrom-Json
         $bulkThrottled = [bool]$bulkManifest.stoppedForThrottling
+        $bulkClientFailure = [bool]$bulkManifest.stoppedForClientError
     }
-    if ($bulkThrottled) {
+    if ($bulkThrottled -or $bulkClientFailure) {
         $configurationDirectory = Join-Path $runDirectory 'configuration'
         $null = New-Item -ItemType Directory -Path $configurationDirectory -ErrorAction Stop
         $skippedConfiguration = [ordered]@{
             tenantId = $expectedTenant
             runStatus = 'skipped'
-            stopReason = 'The initial bulk export encountered throttling or SDK retry exhaustion. Configuration collection was not started.'
+            stopReason = if ($bulkClientFailure) {
+                'The initial bulk export encountered a local SDK URI error. Configuration collection was not started. Start a fresh PowerShell process before retrying.'
+            } else {
+                'The initial bulk export encountered throttling or SDK retry exhaustion. Configuration collection was not started.'
+            }
             retryCircuitOpen = $false
             throttleCircuitOpen = $false
             requests = @()

@@ -3,6 +3,34 @@ $ErrorActionPreference = 'Stop'
 
 $repository = Split-Path -Parent $PSScriptRoot
 $collector = Join-Path $repository 'Collect-IntuneEvidence.ps1'
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($collector, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count) { throw 'The collector contains PowerShell parse errors.' }
+$converter = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'ConvertTo-MgGraphUri'
+}, $true)
+. ([scriptblock]::Create($converter.Extent.Text))
+$continuationPath = '/v1.0/groups?$skiptoken=A%2fb%2B%3D&$select=id,displayName'
+foreach ($authority in @('https://graph.microsoft.com','https://graph.microsoft.com:443')) {
+    if ((ConvertTo-MgGraphUri -Uri "$authority$continuationPath") -cne $continuationPath) {
+        throw 'Converting a Graph continuation URL changed its API path or opaque query.'
+    }
+}
+foreach ($unsafeUri in @(
+    'https://other.example.invalid/beta/groups',
+    'http://graph.microsoft.com/beta/groups',
+    'https://graph.microsoft.com:444/beta/groups',
+    'https://user@graph.microsoft.com/beta/groups',
+    'https://graph.microsoft.com/beta/groups#fragment',
+    'https://graph.microsoft.com?next=/beta/groups',
+    '/beta/groups'
+)) {
+    $rejected = $false
+    try { $null = ConvertTo-MgGraphUri -Uri $unsafeUri } catch { $rejected = $true }
+    if (-not $rejected) { throw "An unsafe Graph continuation URL was accepted: $unsafeUri" }
+}
 $workRoot = Join-Path $env:TEMP ('intune-collector-contract-' + [Guid]::NewGuid().ToString('N'))
 $outputDirectory = Join-Path $workRoot 'evidence'
 $driverPath = Join-Path $workRoot 'Invoke-Collector.ps1'
@@ -54,7 +82,8 @@ function Invoke-MgGraphRequest {
         throw 'Unexpected Graph request options.'
     }
     if ($global:mockRequestContext.MaxRetry -ne 0) { throw 'SDK retries were not disabled during configuration collection.' }
-    if ($Uri -match '^/(?:beta|v1\.0)/') { $Uri = "https://graph.microsoft.com$Uri" }
+    if ($Uri -notmatch '^/(?:beta|v1\.0)/') { throw 'Expected an SDK-relative Graph GET URI.' }
+    $Uri = "https://graph.microsoft.com$Uri"
     [System.IO.File]::AppendAllText('__URIS__', "$Uri$([Environment]::NewLine)")
     if ($global:mockThrottleAllGraphRequests) {
         $exception = [System.InvalidOperationException]::new("Too many retries performed. More than 3 retries encountered. HTTP 429 Too Many Requests.")
@@ -249,7 +278,7 @@ try {
         (Test-Path -LiteralPath (Join-Path $workRoot 'sdk-sleeps.txt'))) {
         throw 'SDK exhaustion did not preserve the request journal or stop further requests/retries.'
     }
-    Write-Output 'PASS collector HTTP status, retry, count, group classification, 404, journal, and throttling circuit'
+    Write-Output 'PASS collector URI conversion, HTTP status, retry, count, group classification, 404, journal, and throttling circuit'
 } finally {
     if (Test-Path -LiteralPath $workRoot) { Remove-Item -LiteralPath $workRoot -Recurse -Force }
 }

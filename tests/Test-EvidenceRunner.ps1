@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateSet('local','bootstrap','partial','throttle','interleaved-throttle','report-limit','long-retry','late-long-retry','sdk-exhaustion','export-throttle','bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle','upload','wrong-tenant','wrong-client','missing-scope','missing-script-scope')][string]$Scenario = 'local'
+    [ValidateSet('local','bootstrap','partial','throttle','interleaved-throttle','report-limit','long-retry','late-long-retry','sdk-exhaustion','uri-error','export-throttle','export-uri-error','bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle','bulk-uri-error','upload','wrong-tenant','wrong-client','missing-scope','missing-script-scope')][string]$Scenario = 'local'
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
@@ -75,11 +75,15 @@ function Invoke-MgGraphRequest {
     if ($Method -eq 'POST') {
         if ($fixture.RequestContext.MaxRetry -ne 0) { throw 'SDK retries were not disabled during report exports.' }
         $fixture.ReportExports++
-        if ($Uri -ne 'https://graph.microsoft.com/beta/deviceManagement/reports/exportJobs' -or $ContentType -ne 'application/json' -or -not ($Body | ConvertFrom-Json).reportName) { throw 'Unexpected Graph write' }
+        if ($Uri -ne '/beta/deviceManagement/reports/exportJobs' -or $ContentType -ne 'application/json' -or -not ($Body | ConvertFrom-Json).reportName) { throw 'Unexpected Graph write' }
         $request = $Body | ConvertFrom-Json
         $fixture.ReportNames.Add([string]$request.reportName)
         $fixture.SelectedColumns = @($request.select)
         if ($fixture.Scenario -eq 'export-throttle') { throw 'HTTP 429 TooManyRequests' }
+        if ($fixture.Scenario -in @('export-uri-error','bulk-uri-error')) {
+            throw [System.InvalidOperationException]::new('Synthetic SDK failure',
+                [System.UriFormatException]::new('Invalid URI: The format of the URI could not be determined.'))
+        }
         if ($fixture.Scenario -in @('bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle') -and $fixture.ReportExports -eq 1) {
             if ($fixture.Gets -ne 0 -or $request.reportName -ne 'DeviceStatusesByConfigurationProfile' -or
                 'PolicyId' -notin $fixture.SelectedColumns -or 'IntuneDeviceId' -notin $fixture.SelectedColumns) {
@@ -93,13 +97,18 @@ function Invoke-MgGraphRequest {
     }
     if ($Method -ne 'GET') { throw 'Unexpected method' }
     if ($fixture.RequestContext.MaxRetry -ne 0) { throw 'SDK retries were not disabled during configuration collection.' }
-    if ($Uri -match '^/(?:beta|v1\.0)/') { $Uri = "https://graph.microsoft.com$Uri" }
+    if ($Uri -notmatch '^/(?:beta|v1\.0)/') { throw 'Expected an SDK-relative Graph GET URI.' }
+    $Uri = "https://graph.microsoft.com$Uri"
     if ($Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/reports/exportJobs/test') {
         $fixture.ReportPolls++
         return [pscustomobject]@{id='test';status='completed';url='https://mock.blob.core.windows.net/report/test.zip?sig=SYNTHETIC'}
     }
     $fixture.Gets++
     $fixture.RequestedUris.Add($Uri)
+    if ($fixture.Scenario -eq 'uri-error') {
+        throw [System.InvalidOperationException]::new('Synthetic SDK failure',
+            [System.UriFormatException]::new('Invalid URI: The format of the URI could not be determined.'))
+    }
     if ($fixture.Scenario -eq 'sdk-exhaustion' -and $Uri -match '/deviceConfigurations/[^/]+/deviceStatuses$') {
         $exception = [System.InvalidOperationException]::new('Too many retries performed. More than 3 retries encountered while sending the request.')
         $exception.Data['GraphRequestId'] = 'runner-throttle-exhausted'
@@ -163,7 +172,7 @@ function Read-Host {
 }
 $arguments=@{TenantId=$fixture.Tenant;ClientId=$fixture.ClientId;CustomerName='Test';OutputRoot=$OutputDirectory}
 if ($Scenario -eq 'upload') { $arguments.Upload=$true; $arguments.StorageAccountName='mockstorage123' }
-if ($Scenario -in @('bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle')) { $arguments.BulkConfigurationStatus=$true }
+if ($Scenario -in @('bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle','bulk-uri-error')) { $arguments.BulkConfigurationStatus=$true }
 if ($Scenario -eq 'wrong-tenant') { $arguments.TenantId='44444444-4444-4444-4444-444444444444' }
 $failure=$null
 try {
@@ -178,30 +187,40 @@ if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-scrip
     if (-not $failure -or $fixture.Gets -or (Test-Path -LiteralPath $OutputDirectory)) { throw "Invalid existing session ($Scenario) was not blocked before collection" }
 } else {
     if ($failure) { throw $failure }
-    if ($fixture.Connects -ne 1 -or $fixture.Disconnects -ne 1 -or ($fixture.Gets -lt 1 -and $Scenario -ne 'bulk-throttle') -or $fixture.RequestContext.MaxRetry -ne 3) { throw 'Authentication lifecycle or SDK retry-setting restoration failed' }
+    if ($fixture.Connects -ne 1 -or $fixture.Disconnects -ne 1 -or ($fixture.Gets -lt 1 -and $Scenario -notin @('bulk-throttle','bulk-uri-error')) -or $fixture.RequestContext.MaxRetry -ne 3) { throw 'Authentication lifecycle or SDK retry-setting restoration failed' }
     $archives=@(Get-ChildItem -LiteralPath $OutputDirectory -Filter '*.zip')
     if ($archives.Count -ne 1) { throw 'Expected one output archive' }
     $archive=[IO.Compression.ZipFile]::OpenRead($archives[0].FullName)
     try {
         $entries=@($archive.Entries | ForEach-Object { $_.FullName.Replace('\','/') })
         if ('configuration/coverage.json' -notin $entries -or 'reports/coverage.json' -notin $entries) { throw 'Coverage manifests missing from archive' }
-        if ($Scenario -eq 'export-throttle') {
+        if ($Scenario -in @('export-throttle','export-uri-error')) {
             $entry = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq 'reports/coverage.json' })[0]
             $reader = [IO.StreamReader]::new($entry.Open())
             try { $reportCoverage = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
             if ($fixture.ReportExports -ne 1 -or $reportCoverage.attemptedReports -ne 1 -or
-                -not $reportCoverage.stoppedForThrottling -or $reportCoverage.reports[0].status -ne 'failed' -or
+                $reportCoverage.failedReports -ne 1 -or $reportCoverage.reports[0].status -ne 'failed' -or
                 @($reportCoverage.reports | Where-Object { $_.status -eq 'skipped' }).Count -ne ($reportCoverage.reports.Count - 1)) {
-                throw 'An export throttle did not stop and record the remaining report requests.'
+                throw 'The export stop condition did not preserve the failure and skip remaining reports.'
             }
-            if ($Scenario -eq 'bulk-throttle') {
-                $configEntry = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq 'configuration/coverage.json' })[0]
-                $reader = [IO.StreamReader]::new($configEntry.Open())
-                try { $configurationCoverage = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-                if ($fixture.Gets -ne 0 -or $fixture.ReportExports -ne 1 -or $configurationCoverage.runStatus -ne 'skipped' -or
-                    $configurationCoverage.stopReason -notmatch 'throttling') {
-                    throw 'Configuration collection did not stop after the priority report was throttled.'
-                }
+            if ($reportCoverage.stoppedForThrottling -ne ($Scenario -eq 'export-throttle') -or
+                $reportCoverage.stoppedForClientError -ne ($Scenario -eq 'export-uri-error')) {
+                throw 'A local SDK URI error was not distinguished from export throttling.'
+            }
+        }
+        if ($Scenario -in @('bulk-throttle','bulk-uri-error')) {
+            $configEntry = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq 'configuration/coverage.json' })[0]
+            $reader = [IO.StreamReader]::new($configEntry.Open())
+            try { $configurationCoverage = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+            $bulkEntry = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq 'bulk-configuration-status/coverage.json' })[0]
+            $reader = [IO.StreamReader]::new($bulkEntry.Open())
+            try { $bulkCoverage = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+            $reason = if ($Scenario -eq 'bulk-uri-error') { 'SDK URI error' } else { 'throttling' }
+            if ($fixture.Gets -ne 0 -or $fixture.ReportExports -ne 1 -or $configurationCoverage.runStatus -ne 'skipped' -or
+                $configurationCoverage.stopReason -notmatch $reason -or $bulkCoverage.failedReports -ne 1 -or
+                $bulkCoverage.stoppedForClientError -ne ($Scenario -eq 'bulk-uri-error') -or
+                $bulkCoverage.stoppedForThrottling -ne ($Scenario -eq 'bulk-throttle')) {
+                throw 'Configuration collection did not stop after the priority report failed with a stop condition.'
             }
         }
         if ($Scenario -in @('bulk','bulk-poll','bulk-fail','bulk-invalid')) {
@@ -230,7 +249,7 @@ if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-scrip
                 throw 'Bulk failure did not preserve the error and stop further report exports.'
             }
         }
-        if ($Scenario -in @('throttle','interleaved-throttle','report-limit','long-retry','late-long-retry','sdk-exhaustion')) {
+        if ($Scenario -in @('throttle','interleaved-throttle','report-limit','long-retry','late-long-retry','sdk-exhaustion','uri-error')) {
             $configurationEntry = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq 'configuration/coverage.json' })[0]
             $reportsEntry = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq 'reports/coverage.json' })[0]
             $configurationReader = [IO.StreamReader]::new($configurationEntry.Open())
@@ -243,6 +262,12 @@ if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-scrip
                 throw 'Report exports were not skipped with the actual configuration stop reason.'
             }
             if ($Scenario -ne 'report-limit' -and $reportsManifest.skipReason -ne $configurationManifest.stopReason) { throw 'The report skip reason does not match the stop reason.' }
+            if ($Scenario -eq 'uri-error' -and ($fixture.Gets -ne 1 -or $fixture.Sleeps -ne 0 -or
+                $configurationManifest.requests.Count -ne 1 -or $configurationManifest.requests[0].status -ne 'failed' -or
+                $configurationManifest.throttleCircuitOpen -or $configurationManifest.throttleFailures -ne 0 -or
+                $configurationManifest.stopReason -notmatch 'URI-format error')) {
+                throw 'A local SDK URI error did not stop at the first request with accurate partial coverage.'
+            }
             if ($Scenario -eq 'report-limit') {
                 $statusRequests = @($fixture.RequestedUris | Where-Object { $_ -match '/deviceConfigurations/[^/]+/deviceStatuses$' })
                 $skipped = @($configurationManifest.requests | Where-Object { $_.status -eq 'skipped' })
@@ -289,8 +314,8 @@ if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-scrip
             }
         }
     } finally { $archive.Dispose() }
-    if ($Scenario -in @('partial','throttle','interleaved-throttle','report-limit','long-retry','late-long-retry','sdk-exhaustion','export-throttle','bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle') -and $code -ne 2) { throw 'Partial evidence did not propagate exit 2' }
-    if ($Scenario -notin @('partial','throttle','interleaved-throttle','report-limit','long-retry','late-long-retry','sdk-exhaustion','export-throttle','bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle') -and $code) { throw 'Successful runner returned failure' }
+    if ($Scenario -in @('partial','throttle','interleaved-throttle','report-limit','long-retry','late-long-retry','sdk-exhaustion','uri-error','export-throttle','export-uri-error','bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle','bulk-uri-error') -and $code -ne 2) { throw 'Partial evidence did not propagate exit 2' }
+    if ($Scenario -notin @('partial','throttle','interleaved-throttle','report-limit','long-retry','late-long-retry','sdk-exhaustion','uri-error','export-throttle','export-uri-error','bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle','bulk-uri-error') -and $code) { throw 'Successful runner returned failure' }
     if ($Scenario -eq 'bootstrap' -and $fixture.Downloads -ne 5) { throw 'Remote launcher did not pin all five downloads to one revision' }
     if ($Scenario -eq 'upload' -and $fixture.Uploads -ne 1) { throw 'Optional upload was not exercised' }
 }

@@ -65,10 +65,14 @@ function ConvertTo-MgGraphUri {
     if (-not [Uri]::TryCreate($trimmed, [UriKind]::Absolute, [ref]$absolute)) {
         throw "Invalid Microsoft Graph URI: $trimmed"
     }
-    if ($absolute.Scheme -ne 'https' -or $absolute.Host -ne 'graph.microsoft.com' -or $absolute.Port -ne 443 -or $absolute.UserInfo) {
+    if ($absolute.Scheme -ne 'https' -or $absolute.Host -ne 'graph.microsoft.com' -or
+        $absolute.Port -ne 443 -or $absolute.UserInfo -or $absolute.Fragment) {
         throw "Refusing non-canonical Microsoft Graph URI: $trimmed"
     }
-    return $trimmed.Substring('https://graph.microsoft.com'.Length)
+    if ($trimmed -notmatch '^https://graph\.microsoft\.com(?::443)?(?<GraphPath>/(?:beta|v1\.0)/.*)$') {
+        throw "Invalid Microsoft Graph API path: $trimmed"
+    }
+    return $Matches.GraphPath
 }
 
 function Get-GraphErrorDetails {
@@ -228,6 +232,11 @@ function Invoke-GraphRead {
             }
             $exception = $errorRecord.Exception
             for ($depth = 0; $exception -and $depth -lt 8; $depth++) {
+                if ($exception -is [System.UriFormatException]) {
+                    $script:graphRetryCircuitOpen = $true
+                    $script:collectionStopReason = 'The Graph SDK could not construct a request or authentication URI. Collection stopped after the first URI-format error. Start a fresh PowerShell process before retrying.'
+                    throw
+                }
                 if ($exception -is [System.TimeoutException] -or
                     $exception -is [System.Threading.Tasks.TaskCanceledException] -or
                     $exception.GetType().FullName -eq 'System.Net.Http.HttpRequestException') {
@@ -301,8 +310,6 @@ function Get-Collection {
     $requestStarted = [DateTime]::UtcNow.ToString('o')
     try {
         while ($next) {
-            $normalizedUri = ConvertTo-MgGraphUri -Uri ([string]$next)
-            $next = [string]$next
             if (-not $seen.Add($next)) { throw 'Repeated continuation URL; paging stopped.' }
             $response = Invoke-GraphRead -Uri $next
             if ($IsCollection) {
