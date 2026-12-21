@@ -93,6 +93,7 @@ function Invoke-MgGraphRequest {
     }
     if ($Method -ne 'GET') { throw 'Unexpected method' }
     if ($fixture.RequestContext.MaxRetry -ne 0) { throw 'SDK retries were not disabled during configuration collection.' }
+    if ($Uri -match '^/(?:beta|v1\.0)/') { $Uri = "https://graph.microsoft.com$Uri" }
     if ($Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/reports/exportJobs/test') {
         $fixture.ReportPolls++
         return [pscustomobject]@{id='test';status='completed';url='https://mock.blob.core.windows.net/report/test.zip?sig=SYNTHETIC'}

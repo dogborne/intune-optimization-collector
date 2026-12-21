@@ -58,6 +58,19 @@ function Get-HeaderValue {
     return $null
 }
 
+function ConvertTo-MgGraphUri {
+    param([Parameter(Mandatory)][string]$Uri)
+    $trimmed = $Uri.Trim()
+    $absolute = $null
+    if (-not [Uri]::TryCreate($trimmed, [UriKind]::Absolute, [ref]$absolute)) {
+        throw "Invalid Microsoft Graph URI: $trimmed"
+    }
+    if ($absolute.Scheme -ne 'https' -or $absolute.Host -ne 'graph.microsoft.com' -or $absolute.Port -ne 443 -or $absolute.UserInfo) {
+        throw "Refusing non-canonical Microsoft Graph URI: $trimmed"
+    }
+    return $trimmed.Substring('https://graph.microsoft.com'.Length)
+}
+
 function Get-GraphErrorDetails {
     param(
         [System.Management.Automation.ErrorRecord]$ErrorRecord,
@@ -176,6 +189,7 @@ function Register-GraphThrottleFailure {
 
 function Invoke-GraphRead {
     param([string]$Uri)
+    $graphUri = ConvertTo-MgGraphUri -Uri $Uri
     $maxRetries = 3
     for ($attempt = 0; ; $attempt++) {
         $statusCode = 0
@@ -183,7 +197,7 @@ function Invoke-GraphRead {
         $responseHeaders = $null
         $response = $null
         try {
-            $response = Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType PSObject `
+            $response = Invoke-MgGraphRequest -Method GET -Uri $graphUri -OutputType PSObject `
                 -StatusCodeVariable 'responseStatusCode' -ResponseHeadersVariable 'responseHeaders' `
                 -SkipHttpErrorCheck -ErrorAction Stop
             if ($responseStatusCode -is [Enum]) { $statusCode = [int]$responseStatusCode }
@@ -287,10 +301,8 @@ function Get-Collection {
     $requestStarted = [DateTime]::UtcNow.ToString('o')
     try {
         while ($next) {
-            $parsed = [Uri]$next
-            if ($parsed.Scheme -ne 'https' -or $parsed.Host -ne 'graph.microsoft.com' -or $parsed.Port -ne 443 -or $parsed.UserInfo) {
-                throw 'Refusing a continuation URL outside the expected Microsoft Graph endpoint.'
-            }
+            $normalizedUri = ConvertTo-MgGraphUri -Uri ([string]$next)
+            $next = [string]$next
             if (-not $seen.Add($next)) { throw 'Repeated continuation URL; paging stopped.' }
             $response = Invoke-GraphRead -Uri $next
             if ($IsCollection) {

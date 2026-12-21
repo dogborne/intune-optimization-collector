@@ -54,6 +54,7 @@ function Invoke-MgGraphRequest {
         throw 'Unexpected Graph request options.'
     }
     if ($global:mockRequestContext.MaxRetry -ne 0) { throw 'SDK retries were not disabled during configuration collection.' }
+    if ($Uri -match '^/(?:beta|v1\.0)/') { $Uri = "https://graph.microsoft.com$Uri" }
     [System.IO.File]::AppendAllText('__URIS__', "$Uri$([Environment]::NewLine)")
     if ($global:mockThrottleAllGraphRequests) {
         $exception = [System.InvalidOperationException]::new("Too many retries performed. More than 3 retries encountered. HTTP 429 Too Many Requests.")
@@ -170,7 +171,7 @@ try {
     if ($scriptRequest.Count -ne 1 -or $scriptRequest[0].httpStatusOnFailure -ne 403 -or
         $scriptRequest[0].graphRequestId -ne 'request-forbidden' -or
         $scriptRequest[0].error -notmatch 'Forbidden: Synthetic missing permission') {
-        throw 'HTTP 403 status, Graph error, or request ID was not recorded accurately.'
+        throw "HTTP 403 status, Graph error, or request ID was not recorded accurately. Count=$($scriptRequest.Count); Status=$($scriptRequest[0].httpStatusOnFailure); RequestId=$($scriptRequest[0].graphRequestId); Error=$($scriptRequest[0].error)"
     }
     $missingGroup = @($manifest.requests | Where-Object { $_.name -eq "groups/$resourceScopeId/detail" })
     if ($missingGroup.Count -ne 1 -or $missingGroup[0].httpStatusOnFailure -ne 404 -or
