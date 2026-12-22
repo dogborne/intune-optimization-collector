@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)][Guid]$TenantId,
     [Parameter(Mandatory)][Guid]$ClientId,
-    [string]$OutputRoot = 'C:\IntuneAssessmentData'
+    [string]$OutputRoot = 'C:\IntuneAssessmentData',
+    [switch]$ComplianceActionsOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,11 +31,13 @@ $exporter = Join-Path $runDirectory 'Export-IntuneEvidenceReports.ps1'
 $reportDirectory = Join-Path $runDirectory 'report'
 $connectedHere = $false
 try {
-    Write-Host "Downloading the corrected exporter at revision $revision..." -ForegroundColor Cyan
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/dogborne/intune-optimization-collector/$revision/Export-IntuneEvidenceReports.ps1" `
-        -UseBasicParsing -OutFile $exporter -ErrorAction Stop
-    if ((Get-FileHash -LiteralPath $exporter -Algorithm SHA256).Hash -ine $expectedHash) {
-        throw 'The downloaded exporter does not match the verified revision. It was not executed.'
+    if (-not $ComplianceActionsOnly) {
+        Write-Host "Downloading the corrected exporter at revision $revision..." -ForegroundColor Cyan
+        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/dogborne/intune-optimization-collector/$revision/Export-IntuneEvidenceReports.ps1" `
+            -UseBasicParsing -OutFile $exporter -ErrorAction Stop
+        if ((Get-FileHash -LiteralPath $exporter -Algorithm SHA256).Hash -ine $expectedHash) {
+            throw 'The downloaded exporter does not match the verified revision. It was not executed.'
+        }
     }
 
     Write-Host 'Complete the device-code sign-in below. Do not pipe this command or start a transcript before sign-in.' -ForegroundColor Yellow
@@ -44,6 +47,34 @@ try {
     $context = Get-MgContext
     if ($context.TenantId -ine $expectedTenant -or $context.ClientId -ine $expectedClient) {
         throw 'The signed-in tenant or application does not match the requested context.'
+    }
+
+    if ($ComplianceActionsOnly) {
+        $policies = Invoke-MgGraphRequest -Method GET `
+            -Uri '/v1.0/deviceManagement/deviceCompliancePolicies?$top=1&$select=id,displayName' -OutputType PSObject -ErrorAction Stop
+        $first = @($policies.value | Select-Object -First 1)
+        if ($first.Count -ne 1 -or [string]$first[0].id -notmatch '^[A-Za-z0-9_-]+$') {
+            throw 'No safe, visible compliance-policy ID was returned; this read path cannot be confirmed.'
+        }
+        $id = [string]$first[0].id
+        $actions = Invoke-MgGraphRequest -Method GET `
+            -Uri "/v1.0/deviceManagement/deviceCompliancePolicies/$id`?`$expand=scheduledActionsForRule(`$expand=scheduledActionConfigurations)" `
+            -OutputType PSObject -ErrorAction Stop
+        if ($actions.scheduledActionsForRule -isnot [System.Array]) {
+            throw 'The stable expanded response did not return a scheduledActionsForRule array.'
+        }
+        foreach ($rule in $actions.scheduledActionsForRule) {
+            if ($rule.scheduledActionConfigurations -isnot [System.Array]) {
+                throw 'An expanded rule did not return a scheduledActionConfigurations array.'
+            }
+        }
+        [IO.File]::WriteAllText((Join-Path $runDirectory 'compliance-actions.json'),
+            (ConvertTo-Json -InputObject $actions -Depth 100 -WarningAction Stop), [Text.UTF8Encoding]::new($false))
+        Write-Host 'PASS: one stable expanded compliance-policy read returned the requested collection shapes.' -ForegroundColor Green
+        Write-Host "Action rules returned: $($actions.scheduledActionsForRule.Count). An empty rule array does not exercise nested action configuration." -ForegroundColor Yellow
+        Write-Host "Evidence retained at: $runDirectory" -ForegroundColor Green
+        Write-Host 'Only two logical Graph GETs were requested. This is not a full collection or a tenant-wide completeness check; no report export or upload was started.' -ForegroundColor Yellow
+        return
     }
 
     $previousRetry = [int](Get-MgRequestContext).MaxRetry

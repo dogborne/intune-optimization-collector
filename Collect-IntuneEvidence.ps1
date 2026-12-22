@@ -4,7 +4,10 @@ param(
     [Parameter(Mandatory)]
     [string]$OutputDirectory,
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$TenantId,
-    [switch]$SkipLegacyDeviceStatuses
+    [switch]$SkipLegacyDeviceStatuses,
+    [switch]$SkipDeviceConfigurationStates,
+    [ValidateRange(0,60000)][int]$RequestIntervalMilliseconds = 250,
+    [string]$ResumeFrom
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,6 +17,16 @@ if (-not $context -or $context.TenantId -ine $TenantId) {
 }
 if (Test-Path -LiteralPath $OutputDirectory) {
     throw 'OutputDirectory must be a new directory; existing evidence will not be overwritten.'
+}
+$resumeRecords = @{}
+$resumeDirectory = $null
+if ($ResumeFrom) {
+    $prior = & (Join-Path $PSScriptRoot 'Read-IntuneEvidenceResume.ps1') -Directory $ResumeFrom -TenantId $TenantId
+    if (-not $prior.manifest.PSObject.Properties['requests']) { throw 'ResumeFrom must contain configuration coverage, not report coverage.' }
+    $resumeDirectory = $prior.directory
+    foreach ($record in $prior.records) {
+        if ($record.name) { $resumeRecords[[string]$record.name] = $record }
+    }
 }
 $root = New-Item -ItemType Directory -Path $OutputDirectory -ErrorAction Stop
 $coverage = [System.Collections.Generic.List[object]]::new()
@@ -161,10 +174,17 @@ function Save-CoverageManifest {
         stopReason = $script:collectionStopReason
         deviceStatusReportLimited = $script:deviceStatusReportLimited
         legacyDeviceStatusesSkippedByRequest = $SkipLegacyDeviceStatuses.IsPresent
+        deviceConfigurationStatesSkippedByRequest = $SkipDeviceConfigurationStates.IsPresent
+        requestIntervalMilliseconds = $RequestIntervalMilliseconds
+        resumedFrom = $resumeDirectory
+        reusedRequests = @($coverage | Where-Object retrieval -eq 'reused').Count
         authenticatedAccount = $context.Account
         grantedScopes = @($context.Scopes)
         apiStatus = if ($incompleteRequests -or $membershipWarnings.Count) { 'incomplete' } else { 'listed-requests-completed' }
         incompleteRequests = $incompleteRequests
+        failedRequests = @($coverage | Where-Object status -eq 'failed').Count
+        partialRequests = @($coverage | Where-Object status -eq 'partial').Count
+        skippedRequests = @($coverage | Where-Object status -eq 'skipped').Count
         membershipWarnings = $membershipWarnings.Count
         referencedGroupCount = $referencedGroups.Count
         enumeratedGroupCount = $enumeratedGroups.Count
@@ -174,6 +194,7 @@ function Save-CoverageManifest {
             'Collected assignment targets, RBAC group scopes and nested groups are enumerated. Unknown reference shapes require review.',
             'Filter evaluation, assignment precedence, effective targeting and conflict analysis are not performed.',
             'Graph collections are not a transactional snapshot and beta APIs may change.',
+            'Resumed files retain their original collection timestamps. Hashes are verified where the prior collector recorded one; older configuration files receive their first file hash at reuse.',
             'Run the separate report exporter for supported exportJobs reports. No script guarantees every Intune portal feature has an accessible Graph representation.',
             'Recovery passwords, decrypted policy secrets, app binaries, endpoint event logs and crash dumps are not retrieved.',
             'Empty groups, missing membership details and hidden membership must be reconciled with directory permissions and the customer.'
@@ -201,6 +222,7 @@ function Invoke-GraphRead {
         $responseHeaders = $null
         $response = $null
         try {
+            if ($RequestIntervalMilliseconds) { Start-Sleep -Milliseconds $RequestIntervalMilliseconds }
             $response = Invoke-MgGraphRequest -Method GET -Uri $graphUri -OutputType PSObject `
                 -StatusCodeVariable 'responseStatusCode' -ResponseHeadersVariable 'responseHeaders' `
                 -SkipHttpErrorCheck -ErrorAction Stop
@@ -294,8 +316,44 @@ function Invoke-GraphRead {
     }
 }
 
+function Add-CoverageRecord {
+    param([object]$Record)
+    $coverage.Add($Record)
+    [System.IO.File]::AppendAllText((Join-Path $root.FullName 'requests.jsonl'),
+        ((ConvertTo-Json -InputObject $Record -Compress -Depth 10) + [Environment]::NewLine),
+        [System.Text.UTF8Encoding]::new($false))
+    if ($coverage.Count % 25 -eq 0) { Save-CoverageManifest -RunStatus 'in-progress' }
+}
+
 function Get-Collection {
-    param([string]$Name, [string]$Uri, [string]$File, [bool]$IsCollection = $true)
+    param(
+        [string]$Name, [string]$Uri, [string]$File, [bool]$IsCollection = $true,
+        [string]$CollectionProperty, [object]$SourceResponse
+    )
+    $cached = $resumeRecords[$Name]
+    if ($cached -and $cached.status -eq 'complete' -and $cached.request -ceq $Uri -and
+        $cached.file -ceq $File -and [string]$cached.collectionProperty -ceq $CollectionProperty) {
+        $sourcePath = Join-Path $resumeDirectory $File
+        $hash = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash
+        if ($cached.sha256 -and $cached.sha256 -ine $hash) { throw "Completed resume data failed its SHA-256 check: $File" }
+        $destination = Join-Path $root.FullName $File
+        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force
+        Copy-Item -LiteralPath $sourcePath -Destination $destination -ErrorAction Stop
+        if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ine $hash) {
+            throw "Resume data changed while being copied: $File"
+        }
+        $json = [IO.File]::ReadAllText($destination)
+        if (-not $json.TrimStart().StartsWith('[')) { throw "Completed resume data is not an array: $File" }
+        $cachedItems = @((ConvertFrom-Json -InputObject ('{"items":' + $json + '}') -ErrorAction Stop).items)
+        if ($cachedItems.Count -ne $cached.count) { throw "Completed resume data has a different item count: $File" }
+        $record = $cached.PSObject.Copy()
+        $record | Add-Member -NotePropertyName retrieval -NotePropertyValue 'reused' -Force
+        $record | Add-Member -NotePropertyName reusedAtUtc -NotePropertyValue ([DateTime]::UtcNow.ToString('o')) -Force
+        $record | Add-Member -NotePropertyName sha256 -NotePropertyValue $hash -Force
+        Add-CoverageRecord -Record $record
+        return ,$cachedItems
+    }
+    $hasSourceResponse = $PSBoundParameters.ContainsKey('SourceResponse')
     $items = [System.Collections.Generic.List[object]]::new()
     $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $next = $Uri
@@ -311,18 +369,21 @@ function Get-Collection {
     try {
         while ($next) {
             if (-not $seen.Add($next)) { throw 'Repeated continuation URL; paging stopped.' }
-            $response = Invoke-GraphRead -Uri $next
+            $response = if ($pages -eq 0 -and $hasSourceResponse) { $SourceResponse } else { Invoke-GraphRead -Uri $next }
             if ($IsCollection) {
-                if (-not $response -or -not $response.PSObject.Properties['value']) {
-                    throw 'Collection response did not contain a value property.'
+                $propertyName = if ($pages -eq 0 -and $CollectionProperty) { $CollectionProperty } else { 'value' }
+                if (-not $response -or -not $response.PSObject.Properties[$propertyName] -or
+                    ($CollectionProperty -and $pages -eq 0 -and $response.$propertyName -isnot [System.Array])) {
+                    throw "Collection response did not contain the requested '$propertyName' collection."
                 }
-                foreach ($item in @($response.value)) {
+                foreach ($item in @($response.$propertyName)) {
                     if ($null -ne $item) { $items.Add($item) }
                 }
                 if ($pages -eq 0 -and $countRequested -and $response.PSObject.Properties['@odata.count']) {
                     $expectedCount = $response.'@odata.count'
                 }
-                $nextProperty = $response.PSObject.Properties['@odata.nextLink']
+                $nextPropertyName = if ($pages -eq 0 -and $CollectionProperty) { "$CollectionProperty@odata.nextLink" } else { '@odata.nextLink' }
+                $nextProperty = $response.PSObject.Properties[$nextPropertyName]
                 $next = if ($nextProperty) { [string]$nextProperty.Value } else { $null }
             } else {
                 if ($null -eq $response) { throw 'The detail response was empty.' }
@@ -350,6 +411,9 @@ function Get-Collection {
         name = $Name
         request = $Uri
         file = $File
+        collectionProperty = $CollectionProperty
+        retrieval = if ($hasSourceResponse) { 'expanded-response' } else { 'graph' }
+        sha256 = (Get-FileHash -LiteralPath $dataPath -Algorithm SHA256).Hash
         status = if ($failure) { if ($pages -gt 0) { 'partial' } else { 'failed' } } else { 'complete' }
         pages = $pages
         count = $items.Count
@@ -362,10 +426,7 @@ function Get-Collection {
         completedUtc = [DateTime]::UtcNow.ToString('o')
         error = $failure
     }
-    $coverage.Add($record)
-    [System.IO.File]::AppendAllText((Join-Path $root.FullName 'requests.jsonl'),
-        ((ConvertTo-Json -InputObject $record -Compress -Depth 10) + [Environment]::NewLine),
-        [System.Text.UTF8Encoding]::new($false))
+    Add-CoverageRecord -Record $record
     if ($code -eq 429 -and $Name -match '^deviceConfigurations/[^/]+/deviceStatuses$' -and
         $failure -match '(?i)you have reached the tenant limit for this report') {
         $script:deviceStatusReportLimited = $true
@@ -395,7 +456,6 @@ function Get-Collection {
         $stop.Data['GraphRetryCircuitOpen'] = $true
         throw $stop
     }
-    if ($coverage.Count % 25 -eq 0) { Save-CoverageManifest -RunStatus 'in-progress' }
     return ,@($items.ToArray())
 }
 
@@ -405,11 +465,7 @@ function Add-CoverageFailure {
     $record = [pscustomobject]@{
         name=$Name; request=$Uri; file=$null; status='failed'; pages=0; count=0; error=$Message
     }
-    $coverage.Add($record)
-    [System.IO.File]::AppendAllText((Join-Path $root.FullName 'requests.jsonl'),
-        ((ConvertTo-Json $record -Compress -Depth 10) + [Environment]::NewLine),
-        [System.Text.UTF8Encoding]::new($false))
-    if ($coverage.Count % 25 -eq 0) { Save-CoverageManifest -RunStatus 'in-progress' }
+    Add-CoverageRecord -Record $record
 }
 
 function Add-SkippedReport {
@@ -418,11 +474,7 @@ function Add-SkippedReport {
         name=$Name; request=$Uri; file=$null; status='skipped'; pages=0; count=$null
         error=$Reason
     }
-    $coverage.Add($record)
-    [System.IO.File]::AppendAllText((Join-Path $root.FullName 'requests.jsonl'),
-        ((ConvertTo-Json $record -Compress -Depth 10) + [Environment]::NewLine),
-        [System.Text.UTF8Encoding]::new($false))
-    if ($coverage.Count % 25 -eq 0) { Save-CoverageManifest -RunStatus 'in-progress' }
+    Add-CoverageRecord -Record $record
 }
 
 function Add-AssignmentGroup {
@@ -518,14 +570,20 @@ foreach ($family in $families) {
             if ($family.name -eq 'deviceConfigurations' -and $child -eq 'deviceStatuses' -and
                 ($SkipLegacyDeviceStatuses -or $script:deviceStatusReportLimited)) {
                 $reason = if ($SkipLegacyDeviceStatuses) {
-                    'Not requested in bulk-report mode. The export is not verified equivalent to this endpoint.'
+                    'Omitted by request (SkipLegacyDeviceStatuses). Any bulk export is not verified equivalent to this endpoint.'
                 } else {
                     'Not requested because the device configuration device-status report returned a tenant report limit.'
                 }
                 Add-SkippedReport -Name "$($family.name)/$id/$child" -Uri "$base/$id/$child" -Reason $reason
                 continue
             }
-            $result = Get-Collection -Name "$($family.name)/$id/$child" -Uri "$base/$id/$child" -File "families\$($family.name)\$id\$child.json"
+            $childUri = "$base/$id/$child"
+            $childArguments = @{}
+            if ($family.name -eq 'compliancePolicies' -and $child -eq 'scheduledActionsForRule') {
+                $childUri = "https://graph.microsoft.com/v1.0/deviceManagement/deviceCompliancePolicies/$id`?`$expand=scheduledActionsForRule(`$expand=scheduledActionConfigurations)"
+                $childArguments.CollectionProperty = 'scheduledActionsForRule'
+            }
+            $result = Get-Collection -Name "$($family.name)/$id/$child" -Uri $childUri -File "families\$($family.name)\$id\$child.json" @childArguments
             if ($child -eq 'assignments') {
                 $scopeTagIds = @(
                     @(
@@ -572,7 +630,9 @@ foreach ($family in $families) {
                         Add-CoverageFailure -Name "$($family.name)/$id/scheduledActionsForRule/invalid-id" -Uri "$base/$id/scheduledActionsForRule" -Message 'Unsafe or missing compliance action-rule ID.'
                         continue
                     }
-                    $null = Get-Collection -Name "$($family.name)/$id/scheduledActionsForRule/$ruleId/scheduledActionConfigurations" -Uri "$base/$id/scheduledActionsForRule/$ruleId/scheduledActionConfigurations" -File "families\$($family.name)\$id\scheduledActionsForRule\$ruleId\scheduledActionConfigurations.json"
+                    $null = Get-Collection -Name "$($family.name)/$id/scheduledActionsForRule/$ruleId/scheduledActionConfigurations" `
+                        -Uri $childUri -SourceResponse $actionRule -CollectionProperty 'scheduledActionConfigurations' `
+                        -File "families\$($family.name)\$id\scheduledActionsForRule\$ruleId\scheduledActionConfigurations.json"
                 }
             }
         }
@@ -615,6 +675,18 @@ while ($queue.Count) {
     $groupId = $queue.Dequeue()
     if (-not $enumeratedGroups.Add($groupId)) { continue }
     $null = Get-Collection -Name "groups/$groupId/detail" -Uri "https://graph.microsoft.com/v1.0/groups/$groupId" -File "groups\$groupId\detail.json" -IsCollection $false
+    if ($coverage[$coverage.Count - 1].httpStatusOnFailure -eq 404) {
+        $membershipWarnings.Add([pscustomobject]@{
+            groupId=$groupId
+            issue='The referenced group lookup returned HTTP 404. Existence and visibility are unresolved; this does not prove deletion.'
+        })
+        foreach ($relationship in @('members','transitiveMembers')) {
+            Add-SkippedReport -Name "groups/$groupId/$relationship" `
+                -Uri "https://graph.microsoft.com/v1.0/groups/$groupId/$relationship`?`$select=id,displayName" `
+                -Reason 'Not requested because the referenced group detail returned HTTP 404; membership remains unresolved.'
+        }
+        continue
+    }
     foreach ($relationship in @('members','transitiveMembers')) {
         $members = Get-Collection -Name "groups/$groupId/$relationship" -Uri "https://graph.microsoft.com/v1.0/groups/$groupId/$relationship`?`$select=id,displayName" -File "groups\$groupId\$relationship.json"
         foreach ($member in $members) {
@@ -640,6 +712,11 @@ foreach ($device in $managedDevices) {
     $null = Get-Collection -Name "managedDevices/$id/detail" -Uri $deviceUri -File "devices\$id\detail.json" -IsCollection $false
     $null = Get-Collection -Name "managedDevices/$id/hardwareInformation" -Uri "$deviceUri`?`$select=id,hardwareInformation,deviceHealthAttestationState" -File "devices\$id\hardwareAndAttestation.json" -IsCollection $false
     foreach ($relationship in @('deviceCompliancePolicyStates','deviceConfigurationStates','users','detectedApps')) {
+        if ($relationship -eq 'deviceConfigurationStates' -and $SkipDeviceConfigurationStates) {
+            Add-SkippedReport -Name "managedDevices/$id/$relationship" -Uri "$deviceUri/$relationship" `
+                -Reason 'Omitted by request (SkipDeviceConfigurationStates). Any bulk export is not verified equivalent to per-device configuration and setting states.'
+            continue
+        }
         $states = Get-Collection -Name "managedDevices/$id/$relationship" -Uri "$deviceUri/$relationship" -File "devices\$id\$relationship.json"
         if ($relationship -in @('deviceCompliancePolicyStates','deviceConfigurationStates')) {
             foreach ($state in $states) {
@@ -654,7 +731,11 @@ foreach ($device in $managedDevices) {
     }
 }
 } catch {
-    if (-not ($_.Exception.Data -and $_.Exception.Data.Contains('GraphRetryCircuitOpen'))) { throw }
+    if (-not ($_.Exception.Data -and $_.Exception.Data.Contains('GraphRetryCircuitOpen'))) {
+        $script:collectionStopReason = $_.Exception.Message
+        Save-CoverageManifest -RunStatus 'failed'
+        throw
+    }
 } finally {
     Set-MgRequestContext -MaxRetry $previousMaxRetry -ErrorAction Stop | Out-Null
 }
@@ -664,5 +745,8 @@ Save-Json -Path (Join-Path $root.FullName 'assignment-targets.json') -Value @($a
 Save-Json -Path (Join-Path $root.FullName 'membership-warnings.json') -Value @($membershipWarnings.ToArray())
 Save-CoverageManifest -RunStatus $(if ($incomplete -or $membershipWarnings.Count) { 'incomplete' } else { 'complete' })
 $summaryColor = if ($incomplete -or $membershipWarnings.Count) { 'Yellow' } else { 'Green' }
-Write-Host "Evidence written to $($root.FullName). Failed or partial requests: $incomplete. Read coverage.json." -ForegroundColor $summaryColor -InformationAction Continue
+$failed = @($coverage | Where-Object status -eq 'failed').Count
+$partial = @($coverage | Where-Object status -eq 'partial').Count
+$skipped = @($coverage | Where-Object status -eq 'skipped').Count
+Write-Host "Evidence written to $($root.FullName). Failed: $failed; partial: $partial; skipped: $skipped logical requests. Read coverage.json." -ForegroundColor $summaryColor -InformationAction Continue
 if ($incomplete -or $membershipWarnings.Count) { exit 2 }

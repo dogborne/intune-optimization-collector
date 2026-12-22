@@ -35,6 +35,14 @@ public sealed class OfflineEvidenceHandler : HttpMessageHandler {
             json = "{\"value\":[{\"id\":\"legacy1\",\"displayName\":\"Synthetic legacy policy\"}]}";
         } else if (request.Method == HttpMethod.Get && path == "/beta/deviceManagement/deviceConfigurations/legacy1") {
             json = "{\"id\":\"legacy1\",\"displayName\":\"Synthetic legacy policy\"}";
+        } else if (request.Method == HttpMethod.Get && path == "/beta/deviceManagement/deviceCompliancePolicies") {
+            json = "{\"value\":[{\"id\":\"compliance1\",\"displayName\":\"Synthetic compliance policy\"}]}";
+        } else if (request.Method == HttpMethod.Get && path == "/beta/deviceManagement/deviceCompliancePolicies/compliance1") {
+            json = "{\"id\":\"compliance1\",\"displayName\":\"Synthetic compliance policy\"}";
+        } else if (request.Method == HttpMethod.Get && path == "/v1.0/deviceManagement/deviceCompliancePolicies/compliance1") {
+            json = "{\"id\":\"compliance1\",\"scheduledActionsForRule\":[{\"id\":\"rule1\",\"scheduledActionConfigurations\":[{\"id\":\"action1\",\"actionType\":\"block\",\"gracePeriodHours\":24}]}]}";
+        } else if (request.Method == HttpMethod.Get && path == "/beta/deviceManagement/managedDevices") {
+            json = "{\"value\":[{\"id\":\"device1\"}]}";
         } else if (request.Method != HttpMethod.Get) {
             throw new InvalidOperationException("Unexpected write in offline test.");
         }
@@ -85,7 +93,11 @@ function Set-MgRequestContext {
     $session.GraphHttpClient = $offlineClient
 }
 function Start-Sleep {
-    param([int]$Seconds)
+    param([int]$Seconds,[int]$Milliseconds)
+    if ($PSBoundParameters.ContainsKey('Milliseconds')) {
+        if ($Milliseconds -ne 250) { throw 'Unexpected request pacing delay.' }
+        return
+    }
     if ($Seconds -ne 8) { throw "Unexpected delay in offline SDK test: $Seconds" }
 }
 function Connect-MgGraph { throw 'Authentication is forbidden in this offline test.' }
@@ -134,9 +146,11 @@ try {
         }
         $configuration = $manifests['configuration/coverage.json']
         $incompleteRequests = @($configuration.requests | Where-Object { $_.status -ne 'complete' })
-        if ($configuration.requests.Count -le 1 -or $incompleteRequests.Count -ne 1 -or
-            $incompleteRequests[0].name -ne 'deviceConfigurations/legacy1/deviceStatuses' -or
-            $incompleteRequests[0].status -ne 'skipped') {
+        if ($configuration.requests.Count -le 1 -or $incompleteRequests.Count -ne 2 -or
+            @($incompleteRequests | Where-Object status -ne 'skipped').Count -or
+            'deviceConfigurations/legacy1/deviceStatuses' -notin @($incompleteRequests.name) -or
+            'managedDevices/device1/deviceConfigurationStates' -notin @($incompleteRequests.name) -or
+            @($configuration.requests | Where-Object retrieval -eq 'expanded-response').Count -ne 1) {
             throw 'The real SDK did not complete configuration collection apart from the explicitly omitted live status.'
         }
         foreach ($path in @('bulk-configuration-status/coverage.json','reports/coverage.json')) {

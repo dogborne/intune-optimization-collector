@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateSet('local','bootstrap','partial','throttle','interleaved-throttle','report-limit','long-retry','late-long-retry','sdk-exhaustion','uri-error','export-throttle','export-uri-error','bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle','bulk-uri-error','upload','wrong-tenant','wrong-client','missing-scope','missing-script-scope')][string]$Scenario = 'local'
+    [ValidateSet('local','bootstrap','partial','throttle','interleaved-throttle','report-limit','long-retry','late-long-retry','sdk-exhaustion','uri-error','export-throttle','export-uri-error','bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle','bulk-uri-error','reports-only','resume','upload','wrong-tenant','wrong-client','missing-scope','missing-script-scope')][string]$Scenario = 'local'
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
@@ -10,7 +10,7 @@ $fixture = @{
     Scenario=$Scenario; Tenant='11111111-1111-1111-1111-111111111111'; ClientId='22222222-2222-2222-2222-222222222222'
     Connected=$false; Connects=0; Disconnects=0; Downloads=0; Uploads=0; Gets=0; ReportExports=0; ReportPolls=0; SelectedColumns=@(); ReportNames=[System.Collections.Generic.List[string]]::new()
     Revision=('a'*40); Repository=$repository
-    RequestContext=[pscustomobject]@{MaxRetry=3}; Sleeps=0; SleepSeconds=[System.Collections.Generic.List[int]]::new(); RequestedUris=[System.Collections.Generic.List[string]]::new()
+    RequestContext=[pscustomobject]@{MaxRetry=3}; PacedGets=0; Sleeps=0; SleepSeconds=[System.Collections.Generic.List[int]]::new(); RequestedUris=[System.Collections.Generic.List[string]]::new()
 }
 function Get-MgRequestContext { $fixture.RequestContext }
 function Set-MgRequestContext {
@@ -19,7 +19,12 @@ function Set-MgRequestContext {
     $fixture.RequestContext.MaxRetry=$MaxRetry
 }
 function Start-Sleep {
-    param([int]$Seconds)
+    param([int]$Seconds,[int]$Milliseconds)
+    if ($PSBoundParameters.ContainsKey('Milliseconds')) {
+        if ($Milliseconds -ne 250) { throw 'Unexpected request pacing delay' }
+        $fixture.PacedGets++
+        return
+    }
     if (@(Get-PSCallStack | Where-Object { $_.ScriptName -like '*Export-IntuneEvidenceReports.ps1' }).Count) {
         if ($Seconds -ne 8) { throw 'Unexpected export pacing delay' }
         return
@@ -136,6 +141,12 @@ function Invoke-MgGraphRequest {
     if ($fixture.Scenario -in @('sdk-exhaustion','interleaved-throttle','report-limit','bulk','bulk-poll','bulk-fail','bulk-invalid') -and $Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/deviceConfigurations') {
         return [pscustomobject]@{ value = @(1..4 | ForEach-Object { [pscustomobject]@{ id = "legacy$_"; displayName = "Legacy policy $_" } }) }
     }
+    if ($fixture.Scenario -in @('bulk','bulk-poll','bulk-fail','bulk-invalid') -and $Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/managedDevices') {
+        return [pscustomobject]@{ value = @(1..3 | ForEach-Object { [pscustomobject]@{ id = "device$_" } }) }
+    }
+    if ($Uri -match '/managedDevices/[^/]+/deviceConfigurationStates') {
+        throw 'Bulk mode must not request the per-device configuration-state endpoint.'
+    }
     [pscustomobject]@{value=@()}
 }
 function Invoke-WebRequest {
@@ -171,8 +182,47 @@ function Read-Host {
     ConvertTo-SecureString "https://mockstorage123.blob.core.windows.net/drop/test.zip?sr=b&spr=https&sp=cw&se=$expiry&sig=SYNTHETIC" -AsPlainText -Force
 }
 $arguments=@{TenantId=$fixture.Tenant;ClientId=$fixture.ClientId;CustomerName='Test';OutputRoot=$OutputDirectory}
+if ($Scenario -eq 'resume') {
+    $prior=Join-Path $OutputDirectory 'prior'
+    $configuration=Join-Path $prior 'configuration'
+    $null=New-Item -ItemType Directory -Path (Join-Path $configuration 'families\configurationPolicies') -Force
+    [IO.File]::WriteAllText((Join-Path $configuration 'families\configurationPolicies\index.json'),'[]')
+    $sourceManifest=@{
+        tenantId=$fixture.Tenant
+        requests=@(@{
+            name='configurationPolicies'; request='https://graph.microsoft.com/beta/deviceManagement/configurationPolicies'
+            file='families\configurationPolicies\index.json'; status='complete'; count=0; pages=1
+            startedUtc='2026-01-01T00:00:00Z'; completedUtc='2026-01-01T00:00:01Z'
+        })
+    }
+    [IO.File]::WriteAllText((Join-Path $configuration 'coverage.json'),(ConvertTo-Json $sourceManifest -Depth 10))
+    foreach ($component in @('bulk-configuration-status','reports')) {
+        $directory=Join-Path $prior $component
+        $null=New-Item -ItemType Directory -Path $directory -Force
+        $name=if($component -eq 'reports') {'ActiveMalware'} else {'DeviceStatusesByConfigurationProfile'}
+        $columns=if($component -eq 'reports') {@()} else {
+            @('PolicyId','PolicyName','IntuneDeviceId','DeviceName','UPN','PolicyStatus',
+                'PspdpuLastModifiedTimeUtc','UnifiedPolicyPlatformType','UnifiedPolicyType','ReportStatus')
+        }
+        $fixture.SelectedColumns=@($columns)
+        $file=Join-Path $directory "$name.zip"
+        Invoke-WebRequest -Uri 'https://mock.blob.core.windows.net/report/test.zip' -OutFile $file -UseBasicParsing
+        $sourceManifest=@{
+            tenantId=$fixture.Tenant
+            reports=@(@{
+                reportName=$name; filter=''; selectedColumns=@($columns); file="$name.zip"; status='downloaded'
+                sha256=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash; jobId='old-job'
+                startedUtc='2026-01-01T00:00:00Z'; completedUtc='2026-01-01T00:00:01Z'
+            })
+        }
+        [IO.File]::WriteAllText((Join-Path $directory 'coverage.json'),(ConvertTo-Json $sourceManifest -Depth 10))
+    }
+    $arguments.ResumeFrom=$prior
+    $arguments.BulkConfigurationStatus=$true
+}
 if ($Scenario -eq 'upload') { $arguments.Upload=$true; $arguments.StorageAccountName='mockstorage123' }
 if ($Scenario -in @('bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle','bulk-uri-error')) { $arguments.BulkConfigurationStatus=$true }
+if ($Scenario -eq 'reports-only') { $arguments.ReportsOnly=$true }
 if ($Scenario -eq 'wrong-tenant') { $arguments.TenantId='44444444-4444-4444-4444-444444444444' }
 $failure=$null
 try {
@@ -187,13 +237,39 @@ if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-scrip
     if (-not $failure -or $fixture.Gets -or (Test-Path -LiteralPath $OutputDirectory)) { throw "Invalid existing session ($Scenario) was not blocked before collection" }
 } else {
     if ($failure) { throw $failure }
-    if ($fixture.Connects -ne 1 -or $fixture.Disconnects -ne 1 -or ($fixture.Gets -lt 1 -and $Scenario -notin @('bulk-throttle','bulk-uri-error')) -or $fixture.RequestContext.MaxRetry -ne 3) { throw 'Authentication lifecycle or SDK retry-setting restoration failed' }
+    if ($fixture.Connects -ne 1 -or $fixture.Disconnects -ne 1 -or ($fixture.Gets -lt 1 -and $Scenario -notin @('bulk-throttle','bulk-uri-error','reports-only')) -or $fixture.RequestContext.MaxRetry -ne 3 -or $fixture.PacedGets -ne $fixture.Gets) { throw 'Authentication lifecycle, pacing or SDK retry-setting restoration failed' }
     $archives=@(Get-ChildItem -LiteralPath $OutputDirectory -Filter '*.zip')
     if ($archives.Count -ne 1) { throw 'Expected one output archive' }
     $archive=[IO.Compression.ZipFile]::OpenRead($archives[0].FullName)
     try {
         $entries=@($archive.Entries | ForEach-Object { $_.FullName.Replace('\','/') })
         if ('configuration/coverage.json' -notin $entries -or 'reports/coverage.json' -notin $entries) { throw 'Coverage manifests missing from archive' }
+        if ($Scenario -eq 'resume') {
+            $readResumedManifest = {
+                param($path)
+                $entry=@($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq $path })[0]
+                $reader=[IO.StreamReader]::new($entry.Open())
+                try { $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+            }
+            $config=& $readResumedManifest 'configuration/coverage.json'
+            $bulk=& $readResumedManifest 'bulk-configuration-status/coverage.json'
+            $reports=& $readResumedManifest 'reports/coverage.json'
+            $catalog=Get-Content -LiteralPath (Join-Path $repository 'IntuneReportNames.json') -Raw | ConvertFrom-Json
+            if ($config.reusedRequests -ne 1 -or $bulk.reusedReports -ne 1 -or $reports.reusedReports -ne 1 -or
+                $fixture.ReportExports -ne ($catalog.Count - 2) -or
+                'DeviceStatusesByConfigurationProfile' -in $fixture.ReportNames -or 'ActiveMalware' -in $fixture.ReportNames) {
+                throw 'Runner did not forward resume sources or reuse older hash-less configuration and matching report exports.'
+            }
+        }
+        if ($Scenario -eq 'reports-only') {
+            $run = @(Get-ChildItem -LiteralPath $OutputDirectory -Directory)[0]
+            $configuration = Get-Content -LiteralPath (Join-Path $run.FullName 'configuration\coverage.json') -Raw | ConvertFrom-Json
+            $reports = Get-Content -LiteralPath (Join-Path $run.FullName 'reports\coverage.json') -Raw | ConvertFrom-Json
+            if ($fixture.Gets -ne 0 -or $fixture.ReportExports -le 0 -or $configuration.runStatus -ne 'skipped' -or
+                $configuration.stopReason -notmatch 'ReportsOnly' -or $reports.failedReports -ne 0 -or $code -ne 2) {
+                throw 'Reports-only recovery did not omit configuration and retain explicit partial coverage.'
+            }
+        }
         if ($Scenario -in @('export-throttle','export-uri-error')) {
             $entry = @($archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq 'reports/coverage.json' })[0]
             $reader = [IO.StreamReader]::new($entry.Open())
@@ -239,6 +315,12 @@ if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-scrip
                 @($skipped | Where-Object { $_.status -ne 'skipped' -or $null -ne $_.file -or $null -ne $_.count }).Count -ne 0 -or
                 @($fixture.RequestedUris | Where-Object { $_ -match '/deviceConfigurations/[^/]+/deviceStatuses$' }).Count -ne 0) {
                 throw 'Bulk mode did not explicitly record all omitted legacy status requests.'
+            }
+            $deviceSkips = @($configurationManifest.requests | Where-Object { $_.name -match '^managedDevices/[^/]+/deviceConfigurationStates$' })
+            if (-not $configurationManifest.deviceConfigurationStatesSkippedByRequest -or $deviceSkips.Count -ne 3 -or
+                @($deviceSkips | Where-Object { $_.status -ne 'skipped' -or $null -ne $_.file }).Count -or
+                $configurationManifest.skippedRequests -ne 7 -or $configurationManifest.failedRequests -ne 0) {
+                throw 'Bulk mode did not distinguish omitted per-device configuration states from failures.'
             }
             if ($Scenario -in @('bulk','bulk-poll') -and ($bulkManifest.failedReports -ne 0 -or $bulkManifest.reports[0].status -ne 'downloaded' -or
                 @($fixture.ReportNames | Where-Object { $_ -eq 'DeviceStatusesByConfigurationProfile' }).Count -ne 1 -or
@@ -315,8 +397,8 @@ if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-scrip
         }
     } finally { $archive.Dispose() }
     if ($Scenario -in @('partial','throttle','interleaved-throttle','report-limit','long-retry','late-long-retry','sdk-exhaustion','uri-error','export-throttle','export-uri-error','bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle','bulk-uri-error') -and $code -ne 2) { throw 'Partial evidence did not propagate exit 2' }
-    if ($Scenario -notin @('partial','throttle','interleaved-throttle','report-limit','long-retry','late-long-retry','sdk-exhaustion','uri-error','export-throttle','export-uri-error','bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle','bulk-uri-error') -and $code) { throw 'Successful runner returned failure' }
-    if ($Scenario -eq 'bootstrap' -and $fixture.Downloads -ne 5) { throw 'Remote launcher did not pin all five downloads to one revision' }
+    if ($Scenario -notin @('partial','throttle','interleaved-throttle','report-limit','long-retry','late-long-retry','sdk-exhaustion','uri-error','export-throttle','export-uri-error','bulk','bulk-poll','bulk-fail','bulk-invalid','bulk-throttle','bulk-uri-error','reports-only') -and $code) { throw 'Successful runner returned failure' }
+    if ($Scenario -eq 'bootstrap' -and $fixture.Downloads -ne 6) { throw 'Remote launcher did not pin all six downloads to one revision' }
     if ($Scenario -eq 'upload' -and $fixture.Uploads -ne 1) { throw 'Optional upload was not exercised' }
 }
 Write-Output "PASS $Scenario"

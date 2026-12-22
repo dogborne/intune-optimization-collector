@@ -66,7 +66,11 @@ function Get-MgContext {
 }
 
 function Start-Sleep {
-    param([int]$Seconds)
+    param([int]$Seconds, [int]$Milliseconds)
+    if ($PSBoundParameters.ContainsKey('Milliseconds')) {
+        if ($Milliseconds -ne 250) { throw 'Unexpected request pacing delay.' }
+        return
+    }
     [System.IO.File]::AppendAllText('__SLEEPS__', "$Seconds$([Environment]::NewLine)")
 }
 
@@ -158,7 +162,7 @@ function Invoke-MgGraphRequest {
     } elseif ($Uri -eq 'https://graph.microsoft.com/v1.0/groups/__RESOURCE_SCOPE__') {
         $status = 404
         $headers['request-id'] = 'request-not-found'
-        $response = [pscustomobject]@{ error = [pscustomobject]@{ code = 'Request_ResourceNotFound'; message = 'Synthetic deleted group' } }
+        $response = [pscustomobject]@{ error = [pscustomobject]@{ code = 'Request_ResourceNotFound'; message = 'Synthetic unavailable group' } }
     } elseif ($Uri -match '^https://graph\.microsoft\.com/v1\.0/groups/([^/?]+)$') {
         $response = [pscustomobject]@{ id = $Matches[1]; displayName = 'Test group' }
     }
@@ -219,6 +223,13 @@ try {
         throw 'A recovered 429 response was incorrectly counted as a terminal failure.'
     }
     $requestedUris = @(Get-Content -LiteralPath $uriJournalPath)
+    $dependentGroupCalls = @($requestedUris | Where-Object { $_ -match "/$resourceScopeId/(?:members|transitiveMembers)" })
+    $dependentGroupRecords = @($manifest.requests | Where-Object { $_.name -match "^groups/$resourceScopeId/(?:members|transitiveMembers)$" })
+    if ($dependentGroupCalls.Count -or $dependentGroupRecords.Count -ne 2 -or
+        @($dependentGroupRecords | Where-Object { $_.status -ne 'skipped' -or $null -ne $_.file }).Count -or
+        $manifest.membershipWarnings -ne 1) {
+        throw 'An unresolved group did not retain its warning and skip only dependent membership requests.'
+    }
     $missingGroupUris = @($requestedUris | Where-Object { $_ -match [regex]::Escape($userId) })
     if ($missingGroupUris.Count) { throw 'A user entraObjectId was incorrectly enumerated as a group.' }
     if ($manifest.referencedGroupCount -ne 3 -or $manifest.enumeratedGroupCount -ne 3) {

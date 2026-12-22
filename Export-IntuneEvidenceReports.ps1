@@ -6,7 +6,8 @@ param(
     [string[]]$ReportName,
     [string]$Filter,
     [string[]]$SelectColumn,
-    [ValidateRange(1,1440)][int]$JobTimeoutMinutes = 30
+    [ValidateRange(1,1440)][int]$JobTimeoutMinutes = 30,
+    [string]$ResumeFrom
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,6 +25,16 @@ foreach ($column in $SelectColumn) {
 foreach ($name in $ReportName) {
     if ($name -notmatch '^[A-Za-z][A-Za-z0-9]+$') { throw 'A report name contains unexpected characters.' }
 }
+$resumeRecords = @{}
+$resumeDirectory = $null
+if ($ResumeFrom) {
+    $prior = & (Join-Path $PSScriptRoot 'Read-IntuneEvidenceResume.ps1') -Directory $ResumeFrom -TenantId $TenantId
+    if (-not $prior.manifest.PSObject.Properties['reports']) { throw 'ResumeFrom must contain report coverage, not configuration coverage.' }
+    $resumeDirectory = $prior.directory
+    foreach ($priorRecord in $prior.records) {
+        if ($priorRecord.reportName) { $resumeRecords[[string]$priorRecord.reportName] = $priorRecord }
+    }
+}
 $root = New-Item -ItemType Directory -Path $OutputDirectory
 $records = [System.Collections.Generic.List[object]]::new()
 # Absolute SDK request URLs can replace its authentication environment without preserving the sign-in endpoint.
@@ -33,6 +44,39 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $exportThrottleStop = $false
 $exportClientStop = $false
+function Save-ReportCoverage {
+    param([string]$RunStatus = 'in-progress')
+    $failed = @($records | Where-Object status -eq 'failed').Count
+    $skipped = @($records | Where-Object status -eq 'skipped').Count
+    $reused = @($records | Where-Object retrieval -eq 'reused').Count
+    $manifest = [ordered]@{
+        tenantId = $TenantId
+        startedUtc = $started
+        completedUtc = if ($RunStatus -eq 'in-progress') { $null } else { [DateTime]::UtcNow.ToString('o') }
+        runStatus = $RunStatus
+        resumedFrom = $resumeDirectory
+        catalogSource = 'https://learn.microsoft.com/intune/device-management/reports/ref-graph-available-reports'
+        catalogReviewed = '2026-12-18'
+        attemptedReports = $records.Count - $skipped - $reused
+        submittedReports = @($records | Where-Object submissionAttempted -eq $true).Count
+        reusedReports = $reused
+        failedReports = $failed
+        skippedReports = $skipped
+        stoppedForThrottling = $exportThrottleStop
+        stoppedForClientError = $exportClientStop
+        limitations = @(
+            'Default exports are requested without a filter or column selection. Selected columns are checked against the CSV header; that does not verify row completeness. Some reports require a policy/device/app-specific filter or a tenant feature/license.',
+            'A failed report is not evidence that the feature is absent. Reconcile the error and rerun that report with documented parameters.',
+            'The public report catalog is not a guarantee of API availability or visibility for this tenant.',
+            'The service can restrict results by RBAC, reporting retention and scope. No portal-equivalence or transactional-snapshot guarantee is made.',
+            'Reused downloads retain their original timestamps. Known prior jobs are polled, not resubmitted; an uncertain prior submission without a job ID requires operator reconciliation.'
+        )
+        reports = @($records.ToArray())
+    }
+    [IO.File]::WriteAllText((Join-Path $root.FullName 'coverage.json'),
+        (ConvertTo-Json $manifest -Depth 20 -WarningAction Stop), [Text.UTF8Encoding]::new($false))
+}
+Save-ReportCoverage
 $previousMaxRetry = [int](Get-MgRequestContext).MaxRetry
 try {
 Set-MgRequestContext -MaxRetry 0 -ErrorAction Stop | Out-Null
@@ -44,17 +88,28 @@ foreach ($name in @($ReportName | Select-Object -Unique)) {
     } else {
         Write-Host "Exporting Intune report: $name" -ForegroundColor Green -InformationAction Continue
     }
-    $record = [ordered]@{
+    $record = [pscustomobject][ordered]@{
         reportName = $name
         filter = $Filter
         selectedColumns = @($SelectColumn)
         startedUtc = [DateTime]::UtcNow.ToString('o')
-        status = 'failed'
+        status = 'in-progress'
+        retrieval = 'graph'
+        submissionAttempted = $false
+        requiresSubmissionReconciliation = $false
+        sourceStartedUtc = $null
+        reusedAtUtc = $null
         jobId = $null
         file = $null
         sha256 = $null
         error = $null
+        completedUtc = $null
+        retryAfterOnFailure = $null
     }
+    $records.Add($record)
+    $cached = $resumeRecords[$name]
+    $matchesPriorRequest = $cached -and [string]$cached.filter -ceq [string]$Filter -and
+        (@($cached.selectedColumns) -join ',') -ceq (@($SelectColumn) -join ',')
     try {
         if ($exportClientStop) {
             $record.status = 'skipped'
@@ -62,15 +117,53 @@ foreach ($name in @($ReportName | Select-Object -Unique)) {
         } elseif ($exportThrottleStop) {
             $record.status = 'skipped'
             $record.error = 'Not requested because an earlier export encountered throttling or SDK retry exhaustion.'
+        } elseif ($matchesPriorRequest -and $cached.status -eq 'downloaded') {
+            if ($cached.file -cne "$name.zip" -or $cached.sha256 -notmatch '^[a-fA-F0-9]{64}$') {
+                throw 'The completed resume report has invalid file or hash metadata.'
+            }
+            $sourceFile = Join-Path $resumeDirectory "$name.zip"
+            if ((Get-FileHash -LiteralPath $sourceFile -Algorithm SHA256).Hash -ine $cached.sha256) {
+                throw 'The completed resume report failed its SHA-256 check.'
+            }
+            $destinationFile = Join-Path $root.FullName "$name.zip"
+            Copy-Item -LiteralPath $sourceFile -Destination $destinationFile -ErrorAction Stop
+            if ((Get-FileHash -LiteralPath $destinationFile -Algorithm SHA256).Hash -ine $cached.sha256) {
+                throw 'The resume report changed while being copied.'
+            }
+            $record.file = "$name.zip"
+            $record.sha256 = $cached.sha256
+            $record.jobId = $cached.jobId
+            $record.startedUtc = $cached.startedUtc
+            $record.completedUtc = $cached.completedUtc
+            $record.reusedAtUtc = [DateTime]::UtcNow.ToString('o')
+            $record.retrieval = 'reused'
+            $record.status = 'downloaded'
+        } elseif ($matchesPriorRequest -and -not $cached.jobId -and
+            ($cached.status -in @('failed','in-progress') -or $cached.requiresSubmissionReconciliation)) {
+            $record.status = 'skipped'
+            $record.requiresSubmissionReconciliation = $true
+            $record.error = 'The prior submission has no known job ID. Reconcile its outcome before explicitly starting a new export without ResumeFrom.'
+            Write-Warning "$name : $($record.error)"
         } else {
         $body = @{ reportName=$name; format='csv' }
         if ($Filter) { $body.filter = $Filter }
         if ($SelectColumn) { $body.select = @($SelectColumn) }
         # This is the only POST: it creates a reporting export job, not an Intune policy or device action.
-        Start-Sleep -Seconds 8
-        $job = Invoke-MgGraphRequest -Method POST -Uri $base -Body (ConvertTo-Json $body -Compress) -ContentType 'application/json' -OutputType PSObject -ErrorAction Stop
+        if ($matchesPriorRequest -and $cached.jobId) {
+            $record.retrieval = 'resumed-job'
+            $record.sourceStartedUtc = $cached.startedUtc
+            $job = [pscustomobject]@{ id=[string]$cached.jobId; status='inProgress' }
+        } else {
+            Start-Sleep -Seconds 8
+            $record.submissionAttempted = $true
+            $record.requiresSubmissionReconciliation = $true
+            Save-ReportCoverage
+            $job = Invoke-MgGraphRequest -Method POST -Uri $base -Body (ConvertTo-Json $body -Compress) -ContentType 'application/json' -OutputType PSObject -ErrorAction Stop
+        }
         if (-not $job.id) { throw 'The export service did not return a job ID.' }
         $record.jobId = [string]$job.id
+        $record.requiresSubmissionReconciliation = $false
+        Save-ReportCoverage
         $jobUri = "$base/$([Uri]::EscapeDataString($record.jobId))"
         $deadline = [DateTime]::UtcNow.AddMinutes($JobTimeoutMinutes)
         while ($job.status -ne 'completed') {
@@ -112,9 +205,20 @@ foreach ($name in @($ReportName | Select-Object -Unique)) {
         $record.status = 'downloaded'
         }
     } catch {
+        $record.status = 'failed'
         $record.error = $_.Exception.Message -replace 'https://\S+', '[URL REDACTED]'
         $exception = $_.Exception
         for ($depth = 0; $exception -and $depth -lt 8; $depth++) {
+            if ($exception.Data -and $exception.Data.Contains('GraphRetryAfter')) {
+                $record.retryAfterOnFailure = [string]$exception.Data['GraphRetryAfter']
+            }
+            if ($exception.PSObject.Properties['Response'] -and $exception.Response -and
+                $exception.Response.Headers -and $exception.Response.Headers.PSObject.Methods['TryGetValues']) {
+                $values = $null
+                if ($exception.Response.Headers.TryGetValues('Retry-After', [ref]$values)) {
+                    $record.retryAfterOnFailure = [string](@($values)[0])
+                }
+            }
             if ($exception -is [System.UriFormatException]) {
                 $exportClientStop = $true
                 break
@@ -136,11 +240,11 @@ foreach ($name in @($ReportName | Select-Object -Unique)) {
         $job = $null
         $downloadUri = $null
     }
-    $record.completedUtc = [DateTime]::UtcNow.ToString('o')
-    $records.Add([pscustomobject]$record)
+    if ($record.retrieval -ne 'reused') { $record.completedUtc = [DateTime]::UtcNow.ToString('o') }
     [System.IO.File]::AppendAllText((Join-Path $root.FullName 'requests.jsonl'),
         ((ConvertTo-Json $record -Compress -Depth 10) + [Environment]::NewLine),
         [System.Text.UTF8Encoding]::new($false))
+    Save-ReportCoverage
 }
 } finally {
     Set-MgRequestContext -MaxRetry $previousMaxRetry -ErrorAction Stop | Out-Null
@@ -148,27 +252,7 @@ foreach ($name in @($ReportName | Select-Object -Unique)) {
 
 $failed = @($records | Where-Object status -eq 'failed').Count
 $skipped = @($records | Where-Object status -eq 'skipped').Count
-$manifest = [ordered]@{
-    tenantId = $TenantId
-    startedUtc = $started
-    completedUtc = [DateTime]::UtcNow.ToString('o')
-    catalogSource = 'https://learn.microsoft.com/intune/device-management/reports/ref-graph-available-reports'
-    catalogReviewed = '2026-12-18'
-    attemptedReports = $records.Count - $skipped
-    failedReports = $failed
-    skippedReports = $skipped
-    stoppedForThrottling = $exportThrottleStop
-    stoppedForClientError = $exportClientStop
-    limitations = @(
-        'Default exports are requested without a filter or column selection. Selected columns are checked against the CSV header; that does not verify row completeness. Some reports require a policy/device/app-specific filter or a tenant feature/license.',
-        'A failed report is not evidence that the feature is absent. Reconcile the error and rerun that report with documented parameters.',
-        'The public report catalog is not a guarantee of API availability or visibility for this tenant.',
-        'The service can restrict results by RBAC, reporting retention and scope. No portal-equivalence or transactional-snapshot guarantee is made.'
-    )
-    reports = @($records.ToArray())
-}
-[System.IO.File]::WriteAllText((Join-Path $root.FullName 'coverage.json'),
-    (ConvertTo-Json $manifest -Depth 20 -WarningAction Stop), [System.Text.UTF8Encoding]::new($false))
+Save-ReportCoverage -RunStatus $(if ($failed -or $skipped) { 'incomplete' } else { 'complete' })
 $summaryColor = if ($failed -or $skipped) { 'Yellow' } else { 'Green' }
 Write-Host "Report exports finished. Failed reports: $failed; skipped reports: $skipped. Read coverage.json; do not equate failures with empty reports." -ForegroundColor $summaryColor -InformationAction Continue
 if ($failed -or $skipped) { exit 2 }

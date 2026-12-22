@@ -1,14 +1,16 @@
 #Requires -Version 5.1
 param(
-    [ValidateSet('success','export-uri-error','hash-mismatch','followup-uri-error')][string]$Scenario = 'success'
+    [ValidateSet('success','export-uri-error','hash-mismatch','followup-uri-error','compliance-actions','compliance-actions-missing')][string]$Scenario = 'success'
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
 $repository = Split-Path -Parent $PSScriptRoot
+$pinnedSource = @(& git -C $repository show '9e0106bea59ade0f9a606244d706f7278ce7050b:Export-IntuneEvidenceReports.ps1')
+if ($LASTEXITCODE -ne 0) { throw 'This offline probe regression test requires Git and its pinned historical exporter commit.' }
 $fixture = @{
-    Scenario=$Scenario; Source=(Join-Path $repository 'Export-IntuneEvidenceReports.ps1')
+    Scenario=$Scenario; Source=(($pinnedSource -join "`n") + "`n")
     Tenant='11111111-1111-1111-1111-111111111111'; ClientId='22222222-2222-2222-2222-222222222222'
-    Connected=$false; Connects=0; Disconnects=0; Posts=0; Polls=0; Followups=0; SetCalls=0
+    Connected=$false; Connects=0; Disconnects=0; Posts=0; Polls=0; Followups=0; SetCalls=0; ComplianceReads=0
     RequestContext=[pscustomobject]@{MaxRetry=3}
 }
 function Get-Module { param($Name,[switch]$ListAvailable) [pscustomobject]@{Name=$Name} }
@@ -41,6 +43,20 @@ function Start-Sleep { param([int]$Seconds) if ($Seconds -ne 8) { throw 'Unexpec
 function Invoke-MgGraphRequest {
     [CmdletBinding()]param($Method,$Uri,$OutputType,$Body,$ContentType)
     if ($OutputType -ne 'PSObject') { throw 'Unexpected output type.' }
+    if ($fixture.Scenario -like 'compliance-actions*' -and $Method -eq 'GET') {
+        $fixture.ComplianceReads++
+        if ($Uri -ceq '/v1.0/deviceManagement/deviceCompliancePolicies?$top=1&$select=id,displayName') {
+            return [pscustomobject]@{ value=@([pscustomobject]@{id='compliance1'}) }
+        }
+        if ($Uri -ceq '/v1.0/deviceManagement/deviceCompliancePolicies/compliance1?$expand=scheduledActionsForRule($expand=scheduledActionConfigurations)') {
+            if ($fixture.Scenario -eq 'compliance-actions-missing') { return [pscustomobject]@{id='compliance1'} }
+            return [pscustomobject]@{
+                id='compliance1'
+                scheduledActionsForRule=@([pscustomobject]@{id='rule1'; scheduledActionConfigurations=@()})
+            }
+        }
+        throw 'Unexpected compliance probe request.'
+    }
     if ($Method -eq 'GET' -and $Uri -eq '/v1.0/organization?$select=id,displayName') {
         $fixture.Followups++
         if ($fixture.Posts -ne 1 -or $fixture.Polls -ne 1 -or $fixture.SetCalls -ne 2 -or $fixture.RequestContext.MaxRetry -ne 3) {
@@ -65,8 +81,8 @@ function Invoke-WebRequest {
     [CmdletBinding()]param($Uri,$OutFile,[switch]$UseBasicParsing)
     if ($Uri -eq 'https://raw.githubusercontent.com/dogborne/intune-optimization-collector/9e0106bea59ade0f9a606244d706f7278ce7050b/Export-IntuneEvidenceReports.ps1') {
         if ($fixture.Scenario -eq 'hash-mismatch') { [IO.File]::WriteAllText($OutFile,'corrupted'); return }
-        # Reproduce GitHub's raw LF bytes rather than the Windows checkout's CRLF bytes.
-        [IO.File]::WriteAllText($OutFile, [IO.File]::ReadAllText($fixture.Source).Replace("`r`n","`n"), [Text.UTF8Encoding]::new($false))
+        # The probe intentionally pins a historical exporter, not the current working tree.
+        [IO.File]::WriteAllText($OutFile, $fixture.Source, [Text.UTF8Encoding]::new($false))
     } elseif ($Uri -eq 'https://mock.blob.core.windows.net/report/test.zip?sig=SYNTHETIC') {
         $archive=[IO.Compression.ZipFile]::Open($OutFile,[IO.Compression.ZipArchiveMode]::Create)
         try {
@@ -80,10 +96,19 @@ $root = Join-Path $env:TEMP ('intune-recovery-probe-' + [Guid]::NewGuid().ToStri
 try {
     $failure=$null
     try {
+        $probeArguments=@{ TenantId=$fixture.Tenant; ClientId=$fixture.ClientId; OutputRoot=$root }
+        if ($Scenario -like 'compliance-actions*') { $probeArguments.ComplianceActionsOnly=$true }
         & ([scriptblock]::Create((Get-Content -LiteralPath (Join-Path $repository 'Test-IntuneSdkRecovery.ps1') -Raw))) `
-            -TenantId $fixture.Tenant -ClientId $fixture.ClientId -OutputRoot $root 6>$null
+            @probeArguments 6>$null
     } catch { $failure=$_.Exception.Message }
-    if ($Scenario -eq 'success') {
+    if ($Scenario -like 'compliance-actions*') {
+        if ($fixture.Connects -ne 1 -or $fixture.Disconnects -ne 1 -or $fixture.ComplianceReads -ne 2 -or
+            $fixture.Posts -or $fixture.Polls -or $fixture.Followups -or
+            ($Scenario -eq 'compliance-actions' -and $failure) -or
+            ($Scenario -eq 'compliance-actions-missing' -and $failure -notmatch 'scheduledActionsForRule array')) {
+            throw "Bounded compliance check did not preserve its request budget and outcome: $failure"
+        }
+    } elseif ($Scenario -eq 'success') {
         if ($failure -or $fixture.Connects -ne 1 -or $fixture.Disconnects -ne 1 -or $fixture.Followups -ne 1) {
             throw "Recovery confirmation did not succeed: $failure"
         }
