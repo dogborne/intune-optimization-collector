@@ -144,8 +144,15 @@ function Invoke-MgGraphRequest {
     if ($fixture.Scenario -in @('bulk','bulk-poll','bulk-fail','bulk-invalid') -and $Uri -eq 'https://graph.microsoft.com/beta/deviceManagement/managedDevices') {
         return [pscustomobject]@{ value = @(1..3 | ForEach-Object { [pscustomobject]@{ id = "device$_" } }) }
     }
+    if ($fixture.Scenario -in @('bulk','bulk-poll','bulk-fail','bulk-invalid') -and $Uri -match '/managedDevices/[^/]+/deviceCompliancePolicyStates$') {
+        return [pscustomobject]@{value=@([pscustomobject]@{id='state1'})}
+    }
     if ($Uri -match '/managedDevices/[^/]+/deviceConfigurationStates') {
         throw 'Bulk mode must not request the per-device configuration-state endpoint.'
+    }
+    if ($fixture.Scenario -in @('bulk','bulk-poll','bulk-fail','bulk-invalid') -and
+        $Uri -match '/managedDevices/[^/]+/deviceCompliancePolicyStates/[^/]+/settingStates$') {
+        throw 'Bulk mode must not request per-device compliance setting states.'
     }
     [pscustomobject]@{value=@()}
 }
@@ -319,8 +326,14 @@ if ($Scenario -in @('wrong-tenant','wrong-client','missing-scope','missing-scrip
             $deviceSkips = @($configurationManifest.requests | Where-Object { $_.name -match '^managedDevices/[^/]+/deviceConfigurationStates$' })
             if (-not $configurationManifest.deviceConfigurationStatesSkippedByRequest -or $deviceSkips.Count -ne 3 -or
                 @($deviceSkips | Where-Object { $_.status -ne 'skipped' -or $null -ne $_.file }).Count -or
-                $configurationManifest.skippedRequests -ne 7 -or $configurationManifest.failedRequests -ne 0) {
+                $configurationManifest.skippedRequests -ne 10 -or $configurationManifest.failedRequests -ne 0) {
                 throw 'Bulk mode did not distinguish omitted per-device configuration states from failures.'
+            }
+            $complianceSkips = @($configurationManifest.requests | Where-Object { $_.name -match '^managedDevices/[^/]+/deviceCompliancePolicyStates/[^/]+/settingStates$' })
+            if (-not $configurationManifest.complianceSettingStatesSkippedByRequest -or $complianceSkips.Count -ne 3 -or
+                @($complianceSkips | Where-Object { $_.status -ne 'skipped' -or $null -ne $_.file }).Count -or
+                @($fixture.RequestedUris | Where-Object { $_ -match '/deviceCompliancePolicyStates/[^/]+/settingStates$' }).Count) {
+                throw 'Bulk mode did not record the skipped compliance setting states without calling Graph.'
             }
             if ($Scenario -in @('bulk','bulk-poll') -and ($bulkManifest.failedReports -ne 0 -or $bulkManifest.reports[0].status -ne 'downloaded' -or
                 @($fixture.ReportNames | Where-Object { $_ -eq 'DeviceStatusesByConfigurationProfile' }).Count -ne 1 -or

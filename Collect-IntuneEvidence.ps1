@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$TenantId,
     [switch]$SkipLegacyDeviceStatuses,
     [switch]$SkipDeviceConfigurationStates,
+    [switch]$SkipComplianceSettingStates,
     [ValidateRange(0,60000)][int]$RequestIntervalMilliseconds = 250,
     [string]$ResumeFrom
 )
@@ -175,6 +176,7 @@ function Save-CoverageManifest {
         deviceStatusReportLimited = $script:deviceStatusReportLimited
         legacyDeviceStatusesSkippedByRequest = $SkipLegacyDeviceStatuses.IsPresent
         deviceConfigurationStatesSkippedByRequest = $SkipDeviceConfigurationStates.IsPresent
+        complianceSettingStatesSkippedByRequest = $SkipComplianceSettingStates.IsPresent
         requestIntervalMilliseconds = $RequestIntervalMilliseconds
         resumedFrom = $resumeDirectory
         reusedRequests = @($coverage | Where-Object retrieval -eq 'reused').Count
@@ -725,7 +727,19 @@ foreach ($device in $managedDevices) {
                     Add-CoverageFailure -Name "managedDevices/$id/$relationship/invalid-id" -Uri "$deviceUri/$relationship" -Message 'Unsafe or missing device policy-state ID.'
                     continue
                 }
-                $null = Get-Collection -Name "managedDevices/$id/$relationship/$stateId/settingStates" -Uri "$deviceUri/$relationship/$stateId/settingStates" -File "devices\$id\$relationship\$stateId\settingStates.json"
+                $stateName = "managedDevices/$id/$relationship/$stateId/settingStates"
+                $stateUri = "$deviceUri/$relationship/$stateId/settingStates"
+                $stateFile = "devices\$id\$relationship\$stateId\settingStates.json"
+                $cachedState = $resumeRecords[$stateName]
+                $reusable = $cachedState -and $cachedState.status -eq 'complete' -and
+                    $cachedState.request -ceq $stateUri -and $cachedState.file -ceq $stateFile -and
+                    -not $cachedState.collectionProperty
+                if ($relationship -eq 'deviceCompliancePolicyStates' -and $SkipComplianceSettingStates -and -not $reusable) {
+                    Add-SkippedReport -Name $stateName -Uri $stateUri `
+                        -Reason 'Omitted by request (SkipComplianceSettingStates); per-device compliance setting-state evidence remains unavailable.'
+                    continue
+                }
+                $null = Get-Collection -Name $stateName -Uri $stateUri -File $stateFile
             }
         }
     }

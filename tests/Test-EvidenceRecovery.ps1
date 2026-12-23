@@ -77,6 +77,13 @@ function Invoke-MgGraphRequest {
     if ($Uri -eq '/beta/deviceManagement/managedDevices') {
         return [pscustomobject]@{ value=@([pscustomobject]@{id='device1'}) }
     }
+    if ($Uri -eq '/beta/deviceManagement/managedDevices/device1/deviceCompliancePolicyStates') {
+        return [pscustomobject]@{ value=@([pscustomobject]@{id='stateA'},[pscustomobject]@{id='stateB'}) }
+    }
+    if ($Uri -eq '/beta/deviceManagement/managedDevices/device1/deviceCompliancePolicyStates/stateB/settingStates') {
+        Set-Variable -Name $StatusCodeVariable -Value 403 -Scope 1
+        return [pscustomobject]@{ error=[pscustomobject]@{code='Forbidden'; message='Synthetic missing permission'} }
+    }
     if ($fixture.FailFilters -and $Uri -eq '/beta/deviceManagement/assignmentFilters') {
         Set-Variable -Name $StatusCodeVariable -Value 403 -Scope 1
         return [pscustomobject]@{ error=[pscustomobject]@{code='Forbidden'; message='Synthetic missing permission'} }
@@ -98,9 +105,10 @@ function Write-FixtureJson {
     [IO.File]::WriteAllText($Path,(ConvertTo-Json -InputObject $Value -Depth 30),[Text.UTF8Encoding]::new($false))
 }
 function Invoke-Configuration {
-    param([string]$Name,[string]$Source)
+    param([string]$Name,[string]$Source,[switch]$SkipCompliance)
     $arguments = @{ TenantId=$tenant; OutputDirectory=(Join-Path $work $Name); SkipLegacyDeviceStatuses=$true; SkipDeviceConfigurationStates=$true }
     if ($Source) { $arguments.ResumeFrom=$Source }
+    if ($SkipCompliance) { $arguments.SkipComplianceSettingStates=$true }
     $global:LASTEXITCODE=0
     $null = & (Join-Path $repository 'Collect-IntuneEvidence.ps1') @arguments 6>$null
     if ($fixture.MaxRetry -ne 3) { throw 'Configuration did not restore SDK retries.' }
@@ -126,15 +134,19 @@ try {
         throw 'Expanded compliance actions were not preserved in the existing evidence shape.'
     }
     $derived = @($original.requests | Where-Object retrieval -eq 'expanded-response')
-    if ($derived.Count -ne 1 -or $original.failedRequests -ne 1 -or $original.skippedRequests -ne 1) {
+    if ($derived.Count -ne 1 -or $original.failedRequests -ne 2 -or $original.skippedRequests -ne 1) {
         throw 'Derived data, omitted device states and actual failures were not distinguished.'
     }
     $sourceHash = (Get-FileHash -LiteralPath (Join-Path $originalDirectory 'inventory\managedDevices.json')).Hash
     $fixture.FailFilters=$false
     $fixture.Gets.Clear()
-    $recovered = Invoke-Configuration -Name 'recovered' -Source $originalDirectory
+    $recovered = Invoke-Configuration -Name 'recovered' -Source $originalDirectory -SkipCompliance
+    $stateA = @($recovered.requests | Where-Object name -eq 'managedDevices/device1/deviceCompliancePolicyStates/stateA/settingStates')
+    $stateB = @($recovered.requests | Where-Object name -eq 'managedDevices/device1/deviceCompliancePolicyStates/stateB/settingStates')
     if ($fixture.Gets.Count -ne 1 -or $fixture.Gets[0] -ne '/beta/deviceManagement/assignmentFilters' -or
-        $recovered.failedRequests -ne 0 -or $recovered.reusedRequests -lt 1 -or $recovered.skippedRequests -ne 1 -or
+        $recovered.failedRequests -ne 0 -or $recovered.reusedRequests -lt 1 -or $recovered.skippedRequests -ne 2 -or
+        -not $recovered.complianceSettingStatesSkippedByRequest -or $stateA.Count -ne 1 -or $stateA[0].retrieval -ne 'reused' -or
+        $stateB.Count -ne 1 -or $stateB[0].status -ne 'skipped' -or $null -ne $stateB[0].file -or
         (Get-FileHash -LiteralPath (Join-Path $originalDirectory 'inventory\managedDevices.json')).Hash -ne $sourceHash) {
         throw 'Configuration recovery repeated completed requests, lost gaps, or changed source evidence.'
     }

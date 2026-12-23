@@ -158,7 +158,8 @@ try {
         $configurationResume = Get-ResumeArguments -Component 'configuration'
         & (Join-Path $scriptDirectory 'Collect-IntuneEvidence.ps1') -TenantId $expectedTenant `
             -OutputDirectory (Join-Path $runDirectory 'configuration') -SkipLegacyDeviceStatuses:$BulkConfigurationStatus `
-            -SkipDeviceConfigurationStates:$BulkConfigurationStatus -RequestIntervalMilliseconds $RequestIntervalMilliseconds @configurationResume
+            -SkipDeviceConfigurationStates:$BulkConfigurationStatus -SkipComplianceSettingStates:$BulkConfigurationStatus `
+            -RequestIntervalMilliseconds $RequestIntervalMilliseconds @configurationResume
         if ($LASTEXITCODE -eq 2) { $incomplete = $true }
         elseif ($LASTEXITCODE -ne 0) { throw "Configuration collector exited with code $LASTEXITCODE." }
     }
